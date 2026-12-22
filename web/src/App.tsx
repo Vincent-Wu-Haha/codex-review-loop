@@ -18,6 +18,7 @@ import {
   VStack,
 } from '@astryxdesign/core/Layout';
 import {List, ListItem} from '@astryxdesign/core/List';
+import {Selector} from '@astryxdesign/core/Selector';
 import {Tab, TabList} from '@astryxdesign/core/TabList';
 import {Table, proportional} from '@astryxdesign/core/Table';
 import type {TableColumn} from '@astryxdesign/core/Table';
@@ -28,6 +29,8 @@ type Repository = {
   ID: number;
   Name: string;
   Reviewers: string[] | null;
+  FeishuChatID: string;
+  FeishuChatName: string;
 };
 
 type ReviewJob = Record<string, unknown> & {
@@ -36,15 +39,22 @@ type ReviewJob = Record<string, unknown> & {
   Reviewer: string;
   Status: string;
   CreatedAt: string;
+  FeishuStatus: string;
 };
 
 type Dashboard = {
   Repositories: Record<string, Repository>;
   Jobs: ReviewJob[];
   Bound: number;
+  GiteaReady: boolean;
+  FeishuReady: boolean;
+  FeishuGroupsAvailable: boolean;
+  PilotRepository: string;
 };
 
-const sections = ['Repositories', 'Activity'];
+type FeishuGroup = {chat_id: string; name: string};
+
+const sections = ['Repositories', 'Connections', 'Activity'];
 const labels: Record<string, string> = {
   queued: 'Waiting for host',
   dispatched: 'Awaiting session result',
@@ -58,6 +68,7 @@ const columns: TableColumn<ReviewJob>[] = [
   {key: 'Binding', header: 'Pull request', width: proportional(3)},
   {key: 'Reviewer', header: 'Reviewer', width: proportional(2)},
   {key: 'StatusLabel', header: 'Status', width: proportional(2)},
+  {key: 'Notice', header: 'Feishu', width: proportional(2)},
   {key: 'Time', header: 'Received', width: proportional(2)},
 ];
 
@@ -67,6 +78,15 @@ export default function App() {
   const [dashboard, setDashboard] = useState<Dashboard>();
   const [repository, setRepository] = useState('');
   const [reviewers, setReviewers] = useState('');
+  const [groups, setGroups] = useState<FeishuGroup[]>();
+  const [groupID, setGroupID] = useState('');
+  const [loadingGroups, setLoadingGroups] = useState(false);
+  const [giteaToken, setGiteaToken] = useState('');
+  const [appID, setAppID] = useState('');
+  const [appSecret, setAppSecret] = useState('');
+  const [hookURL, setHookURL] = useState('');
+  const [hookSecret, setHookSecret] = useState('');
+  const [savingConnections, setSavingConnections] = useState(false);
   const [status, setStatus] = useState<{kind: 'error' | 'success'; message: string}>();
   const [saving, setSaving] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -88,6 +108,55 @@ export default function App() {
     void refresh();
   }, [refresh]);
 
+  const pilot = dashboard?.PilotRepository;
+  useEffect(() => {
+    if (pilot) setRepository(current => current || pilot);
+  }, [pilot]);
+
+  async function saveConnections(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (savingConnections) return;
+    setSavingConnections(true);
+    setStatus(undefined);
+    try {
+      const response = await fetch('/admin/settings', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          GiteaToken: giteaToken, FeishuAppID: appID, FeishuAppSecret: appSecret,
+          FeishuWebhookURL: hookURL, FeishuSignSecret: hookSecret,
+        }),
+      });
+      if (!response.ok) throw new Error((await response.text()).trim());
+      setGiteaToken('');
+      setAppID('');
+      setAppSecret('');
+      setHookURL('');
+      setHookSecret('');
+      setGroups(undefined);
+      setStatus({kind: 'success', message: 'Connection settings saved.'});
+      await refresh();
+    } catch (error) {
+      setStatus({kind: 'error', message: error instanceof Error ? error.message : 'Unable to save connections.'});
+    } finally {
+      setSavingConnections(false);
+    }
+  }
+
+  async function loadGroups() {
+    setLoadingGroups(true);
+    setStatus(undefined);
+    try {
+      const response = await fetch('/admin/feishu/groups');
+      if (!response.ok) throw new Error((await response.text()).trim());
+      setGroups(await response.json() as FeishuGroup[]);
+    } catch (error) {
+      setStatus({kind: 'error', message: error instanceof Error ? error.message : 'Unable to load Feishu groups.'});
+    } finally {
+      setLoadingGroups(false);
+    }
+  }
+
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (saving || !repository.trim()) return;
@@ -97,12 +166,13 @@ export default function App() {
       const response = await fetch('/admin/repositories', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({Repository: repository, Reviewers: reviewers}),
+        body: JSON.stringify({Repository: repository, Reviewers: reviewers, FeishuChatID: groupID}),
       });
       if (!response.ok) throw new Error((await response.text()).trim());
       setStatus({kind: 'success', message: 'Repository enabled and webhook configured.'});
       setRepository('');
       setReviewers('');
+      setGroupID('');
       await refresh();
     } catch (error) {
       setStatus({kind: 'error', message: error instanceof Error ? error.message : 'Unable to save repository.'});
@@ -115,6 +185,7 @@ export default function App() {
   const rows = (dashboard?.Jobs ?? []).map(job => ({
     ...job,
     StatusLabel: labels[job.Status] ?? job.Status,
+    Notice: job.FeishuStatus ? job.FeishuStatus.replaceAll('_', ' ') : '—',
     Time: new Date(job.CreatedAt).toLocaleString(),
   }));
 
@@ -151,6 +222,10 @@ export default function App() {
                 </TabList>
               </VStack>
             )}
+            {dashboard && !dashboard.GiteaReady && (
+              <Banner status="warning" title="Gitea access needs setup"
+                description="Set REVIEW_GITEA_TOKEN on the controller before connecting a repository." />
+            )}
             {status && <Banner status={status.kind} title={status.message} />}
             {section === sections[0] ? (
               <>
@@ -168,9 +243,34 @@ export default function App() {
                       <TextInput label="Delegated reviewers" value={reviewers} onChange={setReviewers}
                         description="Comma-separated Gitea usernames. Leave empty to use requested reviewers or team defaults."
                         isOptional />
+                      {dashboard?.FeishuGroupsAvailable ? (
+                        <VStack gap={2}>
+                          <HStack>
+                            <Button label={groups ? 'Refresh Feishu groups' : 'Load Feishu groups'}
+                              type="button" onClick={() => void loadGroups()} isLoading={loadingGroups} />
+                          </HStack>
+                          {(groups || groupID) && (
+                            <Selector label="Feishu notification group" value={groupID} onChange={setGroupID}
+                              options={[
+                                {value: '', label: 'No group selected'},
+                                ...(groupID && !groups?.some(group => group.chat_id === groupID)
+                                  ? [{value: groupID, label: repositories.find(repo => repo.FeishuChatID === groupID)?.FeishuChatName || 'Current group'}]
+                                  : []),
+                                ...(groups ?? []).map(group => ({value: group.chat_id, label: group.name || group.chat_id})),
+                              ]} hasSearch isOptional />
+                          )}
+                          {groups?.length === 0 && <Text type="supporting">The app bot has no visible groups.</Text>}
+                        </VStack>
+                      ) : (
+                        <Text type="supporting" color="secondary">
+                          {dashboard?.FeishuReady
+                            ? 'Feishu uses the notification destination configured on the controller.'
+                            : 'Connect a Feishu app on the controller to list the bot’s groups here.'}
+                        </Text>
+                      )}
                       <HStack>
                         <Button label="Enable repository" variant="primary" type="submit"
-                          isDisabled={!repository.trim()} isLoading={saving} />
+                          isDisabled={!repository.trim() || dashboard?.GiteaReady === false} isLoading={saving} />
                       </HStack>
                     </VStack>
                   </form>
@@ -185,12 +285,71 @@ export default function App() {
                     <Text color="secondary">{dashboard ? 'No repositories connected.' : 'Loading repositories…'}</Text>
                   ) : (
                     <List density="balanced">
-                      {repositories.map(repo => <ListItem key={repo.ID} label={repo.Name}
-                        description={repo.Reviewers?.join(', ') || 'Gitea reviewers or team default'} />)}
+                      {repositories.map(repo => (
+                        <ListItem key={repo.ID} label={repo.Name}
+                          description={[
+                            repo.Reviewers?.join(', ') || 'Gitea reviewers or team default',
+                            repo.FeishuChatName,
+                          ].filter(Boolean).join(' · ')}
+                          onClick={() => {
+                            setRepository(repo.Name);
+                            setReviewers(repo.Reviewers?.join(', ') ?? '');
+                            setGroupID(repo.FeishuChatID ?? '');
+                            setStatus(undefined);
+                          }} />
+                      ))}
                     </List>
                   )}
                 </Grid>
               </>
+            ) : section === sections[1] ? (
+              <form onSubmit={saveConnections}>
+                <VStack gap={4}>
+                  <Grid columns={{minWidth: 320}} gap={10}>
+                    <VStack gap={1}>
+                      <Heading level={2}>Gitea access</Heading>
+                      <Text type="supporting" color="secondary">
+                        {dashboard?.GiteaReady ? 'An access token is configured.' : 'An access token is required.'}
+                        {' '}Use a token with repository administration access to install the webhook.
+                      </Text>
+                    </VStack>
+                    <TextInput label="Gitea access token" type="password" value={giteaToken}
+                      autoComplete="off" onChange={setGiteaToken} />
+                  </Grid>
+                  <Divider />
+                  <Grid columns={{minWidth: 320}} gap={10}>
+                    <VStack gap={1}>
+                      <Heading level={2}>Feishu application</Heading>
+                      <Text type="supporting" color="secondary">
+                        Enter an enterprise app bot to list its groups. Choose a group on the Repositories page after saving.
+                      </Text>
+                    </VStack>
+                    <VStack gap={4}>
+                      <TextInput label="Feishu App ID" value={appID} onChange={setAppID} placeholder="cli_…" />
+                      <TextInput label="Feishu App Secret" type="password" value={appSecret}
+                        autoComplete="off" onChange={setAppSecret} />
+                    </VStack>
+                  </Grid>
+                  <Divider />
+                  <Grid columns={{minWidth: 320}} gap={10}>
+                    <VStack gap={1}>
+                      <Heading level={2}>Feishu group webhook</Heading>
+                      <Text type="supporting" color="secondary">
+                        Use a custom bot webhook for a single fallback group.
+                      </Text>
+                    </VStack>
+                    <VStack gap={4}>
+                      <TextInput label="Webhook URL" type="password" value={hookURL} autoComplete="off" onChange={setHookURL} />
+                      <TextInput label="Signing secret" type="password" value={hookSecret}
+                        autoComplete="off" onChange={setHookSecret} isOptional />
+                    </VStack>
+                  </Grid>
+                  <HStack>
+                    <Button label="Save connection settings" variant="primary" type="submit"
+                      isLoading={savingConnections} isDisabled={!(giteaToken || appID || hookURL)} />
+                  </HStack>
+                </VStack>
+              </form>
             ) : (
               <VStack gap={2}>
                 <Heading level={2}>Review activity</Heading>

@@ -60,8 +60,8 @@ func serve(ctx context.Context, args []string) error {
 		return errors.New("REVIEW_WORKERS must be a JSON object of host IDs and tokens")
 	}
 	used := []string{os.Getenv("REVIEW_ADMIN_PASSWORD"), os.Getenv("REVIEW_WEBHOOK_SECRET")}
-	if len(used[0]) < 24 || len(used[1]) < 24 || used[0] == used[1] || os.Getenv("REVIEW_GITEA_TOKEN") == "" {
-		return errors.New("configure a Gitea token and distinct admin and webhook secrets of at least 24 characters")
+	if len(used[0]) < 24 || len(used[1]) < 24 || used[0] == used[1] {
+		return errors.New("configure distinct admin and webhook secrets of at least 24 characters")
 	}
 	for host, token := range workers {
 		if !userName.MatchString(host) || len(token) < 24 || slices.Contains(used, token) {
@@ -80,8 +80,18 @@ func serve(ctx context.Context, args []string) error {
 	if _, err := os.Stat(*webDir + "/index.html"); err != nil {
 		return fmt.Errorf("dashboard missing: run npm ci and npm run build in web: %w", err)
 	}
+	feishu, err := feishuFromEnv()
+	if err != nil {
+		return err
+	}
+	pilot := strings.ToLower(os.Getenv("REVIEW_PILOT_REPOSITORY"))
+	if pilot != "" && !repoName.MatchString(pilot) {
+		return errors.New("REVIEW_PILOT_REPOSITORY must use owner/repository format")
+	}
 	c := &controller{
-		db: db, git: gitea{giteaBase, os.Getenv("REVIEW_GITEA_TOKEN"), httpClient()},
+		pilotRepository: pilot, secureAdmin: os.Getenv("REVIEW_SECURE_ADMIN") == "1",
+		feishu: feishu,
+		db:     db, git: gitea{giteaBase, os.Getenv("REVIEW_GITEA_TOKEN"), httpClient()},
 		publicURL: publicBase, adminPassword: used[0], hookSecret: used[1],
 		workers: workers, defaultReviewers: defaults, requireCI: os.Getenv("REVIEW_SKIP_CI") != "1",
 		ui: http.FileServer(http.Dir(*webDir)),

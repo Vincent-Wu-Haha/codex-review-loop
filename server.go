@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -28,6 +29,8 @@ var (
 )
 
 type controller struct {
+	secureAdmin      bool
+	pilotRepository  string
 	db               *store
 	git              gitea
 	publicURL        string
@@ -37,6 +40,7 @@ type controller struct {
 	defaultReviewers []string
 	requireCI        bool
 	ui               http.Handler
+	feishu           *feishuNotifier
 }
 
 type registerInput struct {
@@ -60,7 +64,12 @@ type feedback struct {
 func (c *controller) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("GET /", c.admin(c.ui))
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
 	mux.Handle("GET /admin/state", c.admin(http.HandlerFunc(c.view)))
+	mux.Handle("GET /admin/feishu/groups", c.admin(http.HandlerFunc(c.feishuGroups)))
+	mux.Handle("POST /admin/settings", c.admin(http.HandlerFunc(c.saveSettings)))
 	mux.Handle("POST /admin/repositories", c.admin(http.HandlerFunc(c.addRepo)))
 	mux.HandleFunc("POST /webhooks/gitea", c.webhook)
 	mux.HandleFunc("POST /worker/bind", c.bind)
@@ -74,6 +83,10 @@ func (c *controller) admin(next http.Handler) http.Handler {
 	protected := http.NewCrossOriginProtection().Handler(next)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
+		if !c.secureRequest(r) {
+			http.Error(w, "use the HTTPS dashboard or an SSH tunnel", http.StatusForbidden)
+			return
+		}
 		user, password, ok := r.BasicAuth()
 		if !ok || user != "admin" || !equalSecret(password, c.adminPassword) {
 			w.Header().Set("WWW-Authenticate", `Basic realm="Review Loop"`)
@@ -84,11 +97,20 @@ func (c *controller) admin(next http.Handler) http.Handler {
 	})
 }
 
+func (c *controller) secureRequest(r *http.Request) bool {
+	host, _, _ := net.SplitHostPort(r.RemoteAddr)
+	return !c.secureAdmin || r.TLS != nil || net.ParseIP(host).IsLoopback()
+}
+
 func equalSecret(a, b string) bool {
 	return b != "" && subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
 }
 
 func (c *controller) authenticate(w http.ResponseWriter, r *http.Request) (string, bool) {
+	if !c.secureRequest(r) {
+		http.Error(w, "use the HTTPS controller or an SSH tunnel", http.StatusForbidden)
+		return "", false
+	}
 	host := r.Header.Get("X-Review-Host")
 	token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 	if !equalSecret(token, c.workers[host]) || !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
@@ -120,6 +142,7 @@ func bindingKey(repo string, number int) string {
 
 func (c *controller) view(w http.ResponseWriter, _ *http.Request) {
 	snapshot := c.db.snapshot()
+	feishu := c.notifier()
 	jobs := make([]job, 0, len(snapshot.Jobs))
 	for _, j := range snapshot.Jobs {
 		jobs = append(jobs, j)
@@ -129,10 +152,14 @@ func (c *controller) view(w http.ResponseWriter, _ *http.Request) {
 		jobs = jobs[:50]
 	}
 	jsonResponse(w, struct {
-		Repositories map[string]repository
-		Jobs         []job
-		Bound        int
-	}{snapshot.Repositories, jobs, len(snapshot.Bindings)})
+		Repositories          map[string]repository
+		Jobs                  []job
+		Bound                 int
+		GiteaReady            bool
+		FeishuReady           bool
+		FeishuGroupsAvailable bool
+		PilotRepository       string
+	}{snapshot.Repositories, jobs, len(snapshot.Bindings), c.gitea().token != "", feishu != nil, feishu != nil && feishu.appID != "", c.pilotRepository})
 }
 
 func reviewersFrom(input string) ([]string, error) {
@@ -157,7 +184,11 @@ func (c *controller) repoFrom(input string) string {
 }
 
 func (c *controller) addRepo(w http.ResponseWriter, r *http.Request) {
-	var input struct{ Repository, Reviewers string }
+	if c.gitea().token == "" {
+		http.Error(w, "Gitea access has not been configured on the controller", http.StatusServiceUnavailable)
+		return
+	}
+	var input struct{ Repository, Reviewers, FeishuChatID string }
 	if !readJSON(w, r, &input) {
 		return
 	}
@@ -167,21 +198,39 @@ func (c *controller) addRepo(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "use owner/repository and comma-separated Gitea usernames", http.StatusBadRequest)
 		return
 	}
+	groupName := ""
+	if input.FeishuChatID != "" {
+		if c.notifier() == nil || c.notifier().appID == "" {
+			http.Error(w, "configure the Feishu app before choosing a group", http.StatusServiceUnavailable)
+			return
+		}
+		groups, err := c.notifier().groups(r.Context())
+		if err != nil {
+			http.Error(w, "unable to verify the selected Feishu group", http.StatusBadGateway)
+			return
+		}
+		i := slices.IndexFunc(groups, func(g feishuGroup) bool { return g.ID == input.FeishuChatID })
+		if i < 0 {
+			http.Error(w, "the Feishu bot cannot see the selected group", http.StatusBadRequest)
+			return
+		}
+		groupName = groups[i].Name
+	}
 	var result struct {
 		ID            int64
 		DefaultBranch string `json:"default_branch"`
 	}
-	if err := c.git.call(r.Context(), "GET", name, nil, &result); err != nil || result.ID <= 0 {
+	if err := c.gitea().call(r.Context(), "GET", name, nil, &result); err != nil || result.ID <= 0 {
 		http.Error(w, "Gitea repository unavailable", http.StatusBadGateway)
 		return
 	}
-	if err := c.git.enableHook(r.Context(), name, c.publicURL+"/webhooks/gitea", c.hookSecret); err != nil {
+	if err := c.gitea().enableHook(r.Context(), name, c.publicURL+"/webhooks/gitea", c.hookSecret); err != nil {
 		http.Error(w, "unable to configure Gitea webhook", http.StatusBadGateway)
 		log.Printf("configure webhook: %v", err)
 		return
 	}
 	if err := c.db.update(func(s *state) error {
-		s.Repositories[name] = repository{ID: result.ID, Name: name, Reviewers: users, DefaultBranch: result.DefaultBranch}
+		s.Repositories[name] = repository{ID: result.ID, Name: name, Reviewers: users, DefaultBranch: result.DefaultBranch, FeishuChatID: input.FeishuChatID, FeishuChatName: groupName}
 		return nil
 	}); err != nil {
 		http.Error(w, "unable to save repository", http.StatusInternalServerError)
@@ -212,7 +261,7 @@ func (c *controller) bind(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	b := binding{Repository: name, Number: input.Number, Host: host, Thread: input.Thread}
-	pr, err := c.git.pull(r.Context(), b)
+	pr, err := c.gitea().pull(r.Context(), b)
 	if err != nil {
 		http.Error(w, "unable to verify pull request", http.StatusBadGateway)
 		return
@@ -293,7 +342,7 @@ func (c *controller) webhook(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	pr, err := c.git.pull(r.Context(), b)
+	pr, err := c.gitea().pull(r.Context(), b)
 	if err != nil {
 		http.Error(w, "unable to read pull request", http.StatusBadGateway)
 		return
@@ -304,7 +353,7 @@ func (c *controller) webhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var reviews []review
-	if err := c.git.call(r.Context(), "GET", pullPath(name, b.Number)+"/reviews?limit=50", nil, &reviews); err != nil {
+	if err := c.gitea().call(r.Context(), "GET", pullPath(name, b.Number)+"/reviews?limit=50", nil, &reviews); err != nil {
 		http.Error(w, "unable to read reviews", http.StatusBadGateway)
 		return
 	}
@@ -393,7 +442,7 @@ func (c *controller) details(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	repo := c.db.snapshot().Repositories[b.Repository]
-	pr, err := c.git.pull(r.Context(), b)
+	pr, err := c.gitea().pull(r.Context(), b)
 	if err != nil {
 		http.Error(w, "unable to read pull request", http.StatusBadGateway)
 		return
@@ -404,7 +453,7 @@ func (c *controller) details(w http.ResponseWriter, r *http.Request) {
 	}
 	path := fmt.Sprintf("%s/reviews/%d", pullPath(b.Repository, b.Number), j.ReviewID)
 	out := feedback{Job: j, Binding: b}
-	if err := c.git.call(r.Context(), "GET", path, nil, &out.Review); err != nil {
+	if err := c.gitea().call(r.Context(), "GET", path, nil, &out.Review); err != nil {
 		http.Error(w, "unable to load the review", http.StatusBadGateway)
 		return
 	}
@@ -412,7 +461,7 @@ func (c *controller) details(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "review no longer matches the recorded task", http.StatusConflict)
 		return
 	}
-	if err := c.git.call(r.Context(), "GET", path+"/comments", nil, &out.Comments); err != nil {
+	if err := c.gitea().call(r.Context(), "GET", path+"/comments", nil, &out.Comments); err != nil {
 		http.Error(w, "unable to load review comments", http.StatusBadGateway)
 		return
 	}
@@ -431,7 +480,7 @@ func (c *controller) result(w http.ResponseWriter, r *http.Request) {
 	switch input.Status {
 	case "updated":
 		repo := c.db.snapshot().Repositories[b.Repository]
-		pr, err := c.git.pull(r.Context(), b)
+		pr, err := c.gitea().pull(r.Context(), b)
 		if err != nil {
 			http.Error(w, "unable to verify pushed commit", http.StatusBadGateway)
 			return
@@ -481,7 +530,7 @@ func (c *controller) reconcile(ctx context.Context) {
 		if b.Closed {
 			continue
 		}
-		pr, err := c.git.pull(ctx, b)
+		pr, err := c.gitea().pull(ctx, b)
 		if err != nil {
 			log.Printf("inspect %s: %v", key, err)
 			continue
@@ -497,8 +546,18 @@ func (c *controller) reconcile(ctx context.Context) {
 			c.assign(ctx, key, b, pr, snapshot.Repositories[b.Repository])
 		}
 		for _, j := range snapshot.Jobs {
-			if j.Binding == key && j.Status == "waiting_for_ci" {
+			if j.Binding != key {
+				continue
+			}
+			if j.Status == "waiting_for_ci" {
 				c.rereview(ctx, b, pr, j)
+			}
+			if j.Status == "review_requested" && j.FeishuStatus == "pending" {
+				if pr.Head.SHA != j.NewSHA {
+					c.setFeishuStatus(j.ID, "pending", "superseded")
+				} else {
+					c.notifyReviewer(ctx, b, j)
+				}
 			}
 		}
 	}
@@ -549,7 +608,7 @@ func (c *controller) assign(ctx context.Context, key string, b binding, pr pullR
 	needed := slices.DeleteFunc(slices.Clone(users), func(login string) bool {
 		return slices.ContainsFunc(pr.RequestedReviewers, func(u identity) bool { return strings.EqualFold(u.Login, login) })
 	})
-	if err := c.git.requestReview(ctx, b, needed); err != nil {
+	if err := c.gitea().requestReview(ctx, b, needed); err != nil {
 		log.Printf("request review for %s: %v", key, err)
 		return
 	}
@@ -570,7 +629,7 @@ func (c *controller) rereview(ctx context.Context, b binding, pr pullRequest, j 
 	}
 	if c.requireCI {
 		var combined struct{ State string }
-		if err := c.git.call(ctx, "GET", b.Repository+"/commits/"+j.NewSHA+"/status", nil, &combined); err != nil {
+		if err := c.gitea().call(ctx, "GET", b.Repository+"/commits/"+j.NewSHA+"/status", nil, &combined); err != nil {
 			log.Printf("inspect CI for %s: %v", j.ID, err)
 			return
 		}
@@ -582,7 +641,7 @@ func (c *controller) rereview(ctx context.Context, b binding, pr pullRequest, j 
 		return strings.EqualFold(j.Reviewer, u.Login)
 	})
 	if !alreadyRequested {
-		if err := c.git.requestReview(ctx, b, []string{j.Reviewer}); err != nil {
+		if err := c.gitea().requestReview(ctx, b, []string{j.Reviewer}); err != nil {
 			log.Printf("request re-review for %s: %v", j.ID, err)
 			return
 		}
@@ -591,14 +650,145 @@ func (c *controller) rereview(ctx context.Context, b binding, pr pullRequest, j 
 }
 
 func (c *controller) finishJob(id, status string) {
+	notifier := c.notifier()
 	if err := c.db.update(func(s *state) error {
 		j := s.Jobs[id]
 		if j.Status == "waiting_for_ci" {
 			j.Status = status
+			if status == "review_requested" && notifier.canNotify(j.Reviewer, s.Repositories[s.Bindings[j.Binding].Repository].FeishuChatID) {
+				j.FeishuStatus = "pending"
+			}
 			s.Jobs[id] = j
 		}
 		return nil
 	}); err != nil {
 		log.Printf("persist completion of %s: %v", id, err)
 	}
+}
+
+func (c *controller) setFeishuStatus(id, from, to string) bool {
+	err := c.db.update(func(s *state) error {
+		j, ok := s.Jobs[id]
+		if !ok || j.FeishuStatus != from {
+			return errors.New("notification state already changed")
+		}
+		j.FeishuStatus = to
+		s.Jobs[id] = j
+		return nil
+	})
+	if err != nil {
+		log.Printf("persist Feishu notification state for %s: %v", id, err)
+	}
+	return err == nil
+}
+
+func (c *controller) notifyReviewer(ctx context.Context, b binding, j job) {
+	chatID := c.db.snapshot().Repositories[b.Repository].FeishuChatID
+	if !c.notifier().canNotify(j.Reviewer, chatID) || !c.setFeishuStatus(j.ID, "pending", "sending") {
+		return
+	}
+	if err := c.notifier().send(ctx, c.git.base, b, j, chatID); err != nil {
+		log.Printf("Feishu notification for %s: %v", j.ID, err)
+		c.setFeishuStatus(j.ID, "sending", "failed")
+		return
+	}
+	c.setFeishuStatus(j.ID, "sending", "sent")
+}
+
+func (c *controller) feishuGroups(w http.ResponseWriter, r *http.Request) {
+	if c.notifier() == nil || c.notifier().appID == "" {
+		http.Error(w, "configure a Feishu app to list groups", http.StatusServiceUnavailable)
+		return
+	}
+	groups, err := c.notifier().groups(r.Context())
+	if err != nil {
+		log.Printf("list Feishu groups: %v", err)
+		http.Error(w, "unable to list groups; confirm the app has group read permission", http.StatusBadGateway)
+		return
+	}
+	jsonResponse(w, groups)
+}
+
+func (c *controller) gitea() gitea {
+	g := c.git
+	if token := c.db.snapshot().Settings.GiteaToken; token != "" {
+		g.token = token
+	}
+	return g
+}
+
+func (c *controller) notifier() *feishuNotifier {
+	config := c.db.snapshot().Settings
+	if config.FeishuAppID == "" && config.FeishuWebhookURL == "" {
+		return c.feishu
+	}
+	n := &feishuNotifier{client: httpClient(), apiBase: "https://open.feishu.cn/open-apis"}
+	if c.feishu != nil {
+		*n = *c.feishu
+	}
+	if config.FeishuAppID != "" {
+		n.appID, n.appSecret = config.FeishuAppID, config.FeishuAppSecret
+	}
+	if config.FeishuWebhookURL != "" {
+		n.hookURL, n.hookSecret = config.FeishuWebhookURL, config.FeishuSignSecret
+	}
+	return n
+}
+
+func (c *controller) saveSettings(w http.ResponseWriter, r *http.Request) {
+	var input settings
+	if !readJSON(w, r, &input) {
+		return
+	}
+	input.GiteaToken = strings.TrimSpace(input.GiteaToken)
+	input.FeishuAppID = strings.TrimSpace(input.FeishuAppID)
+	input.FeishuAppSecret = strings.TrimSpace(input.FeishuAppSecret)
+	input.FeishuWebhookURL = strings.TrimSpace(input.FeishuWebhookURL)
+	input.FeishuSignSecret = strings.TrimSpace(input.FeishuSignSecret)
+	if (input.FeishuAppID == "") != (input.FeishuAppSecret == "") ||
+		(input.FeishuSignSecret != "" && input.FeishuWebhookURL == "") {
+		http.Error(w, "enter the app ID with its secret, or the custom bot URL with its signing secret if enabled", http.StatusBadRequest)
+		return
+	}
+	if input.FeishuWebhookURL != "" && !validFeishuWebhook(input.FeishuWebhookURL) {
+		http.Error(w, "enter a Feishu custom bot HTTPS webhook URL", http.StatusBadRequest)
+		return
+	}
+	if input.GiteaToken != "" && c.pilotRepository != "" {
+		g := c.git
+		g.token = input.GiteaToken
+		var repo struct {
+			Permissions struct{ Admin bool }
+		}
+		if err := g.call(r.Context(), http.MethodGet, c.pilotRepository, nil, &repo); err != nil || !repo.Permissions.Admin {
+			http.Error(w, "Gitea token cannot administer the pilot repository", http.StatusBadGateway)
+			return
+		}
+	}
+	if input.FeishuAppID != "" {
+		n := feishuNotifier{client: httpClient(), apiBase: "https://open.feishu.cn/open-apis", appID: input.FeishuAppID, appSecret: input.FeishuAppSecret}
+		if _, err := n.appToken(r.Context()); err != nil {
+			http.Error(w, "Feishu did not accept the app credentials", http.StatusBadGateway)
+			return
+		}
+	}
+	err := c.db.update(func(s *state) error {
+		if input.GiteaToken != "" {
+			s.Settings.GiteaToken = input.GiteaToken
+		}
+		if input.FeishuAppID != "" {
+			s.Settings.FeishuAppID = input.FeishuAppID
+			s.Settings.FeishuAppSecret = input.FeishuAppSecret
+		}
+		if input.FeishuWebhookURL != "" {
+			s.Settings.FeishuWebhookURL = input.FeishuWebhookURL
+			s.Settings.FeishuSignSecret = input.FeishuSignSecret
+		}
+		return nil
+	})
+	if err != nil {
+		http.Error(w, "unable to persist connection settings", http.StatusInternalServerError)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
