@@ -48,7 +48,7 @@ Open **Connections** using HTTPS or an SSH tunnel. Save your existing enterprise
 
 A custom group webhook can instead be saved with its signing secret, if signing is enabled. This fallback sends to that one fixed group. Optional direct reviewer messages use `REVIEW_FEISHU_REVIEWERS`, a JSON map from Gitea usernames to the same Feishu application's open IDs. A repository's selected group takes precedence. Bot credentials entered in the dashboard stay in the controller's private state file.
 
-The controller sends a Feishu notification after requesting re-review when CI passes. The Activity page shows the delivery status. An ambiguous delivery is left visible for inspection to avoid sending the same group notification twice.
+The controller sends an initial Feishu group notification after requesting review for a ready PR, and sends a re-review notification when a fix passes CI. Group notifications mention reviewers whose Feishu accounts are linked. The Activity page shows the delivery status. An ambiguous delivery is left visible for inspection to avoid sending the same group notification twice.
 
 ## Connect a Codex session
 

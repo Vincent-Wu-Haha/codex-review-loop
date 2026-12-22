@@ -248,11 +248,15 @@ func (c *controller) addRepo(w http.ResponseWriter, r *http.Request) {
 			links[id] = login
 		}
 		s.Repositories[name] = repository{ID: result.ID, Name: name, Reviewers: users, DefaultBranch: result.DefaultBranch, FeishuChatID: input.FeishuChatID, FeishuChatName: groupName, ReviewerLinks: links}
-		if !slices.Equal(previous.Reviewers, users) {
+		changedReviewers := !slices.Equal(previous.Reviewers, users)
+		if changedReviewers || previous.FeishuChatID != input.FeishuChatID {
 			for key, b := range s.Bindings {
 				if b.Repository == name && !b.Closed {
-					b.Reviewers = nil
-					b.Requested = false
+					b.InitialNotice = feishuDelivery{}
+					if changedReviewers {
+						b.Reviewers = nil
+						b.Requested = false
+					}
 					s.Bindings[key] = b
 				}
 			}
@@ -571,6 +575,8 @@ func (c *controller) reconcile(ctx context.Context) {
 		}
 		if !b.Requested {
 			c.assign(ctx, key, b, pr, snapshot.Repositories[b.Repository])
+		} else {
+			c.notifyInitialReview(ctx, key, b, snapshot.Repositories[b.Repository], pr.Head.SHA)
 		}
 		for _, j := range snapshot.Jobs {
 			if j.Binding != key {
@@ -649,6 +655,43 @@ func (c *controller) assign(ctx context.Context, key string, b binding, pr pullR
 	}
 }
 
+func (c *controller) notifyInitialReview(ctx context.Context, key string, b binding, repo repository, sha string) {
+	notifier := c.notifier()
+	if b.InitialNotice.Status != "" || len(b.Reviewers) == 0 || notifier == nil ||
+		!(notifier.hookURL != "" || (notifier.appID != "" && repo.FeishuChatID != "")) {
+		return
+	}
+	if err := c.db.update(func(s *state) error {
+		current := s.Bindings[key]
+		if current.Closed || !current.Requested || current.InitialNotice.Status != "" ||
+			!slices.Equal(current.Reviewers, b.Reviewers) || s.Repositories[b.Repository].FeishuChatID != repo.FeishuChatID {
+			return errors.New("initial review notification state changed")
+		}
+		current.InitialNotice.Status = "sending"
+		s.Bindings[key] = current
+		return nil
+	}); err != nil {
+		log.Printf("persist initial Feishu notification for %s: %v", key, err)
+		return
+	}
+	receipt, err := notifier.sendInitialReview(ctx, c.git.base, b, repo, sha)
+	receipt.Status = "sent"
+	if err != nil {
+		receipt.Status = "failed"
+		log.Printf("send initial Feishu notification for %s: %v", key, err)
+	}
+	if err := c.db.update(func(s *state) error {
+		current := s.Bindings[key]
+		if current.InitialNotice.Status == "sending" {
+			current.InitialNotice = receipt
+			s.Bindings[key] = current
+		}
+		return nil
+	}); err != nil {
+		log.Printf("persist initial Feishu receipt for %s: %v", key, err)
+	}
+}
+
 func (c *controller) rereview(ctx context.Context, b binding, pr pullRequest, j job) {
 	if pr.Head.SHA != j.NewSHA {
 		c.finishJob(j.ID, "stale")
@@ -710,11 +753,11 @@ func (c *controller) setFeishuStatus(id, from, to string) bool {
 }
 
 func (c *controller) notifyReviewer(ctx context.Context, b binding, j job) {
-	chatID := c.db.snapshot().Repositories[b.Repository].FeishuChatID
-	if !c.notifier().canNotify(j.Reviewer, chatID) || !c.setFeishuStatus(j.ID, "pending", "sending") {
+	repo := c.db.snapshot().Repositories[b.Repository]
+	if !c.notifier().canNotify(j.Reviewer, repo.FeishuChatID) || !c.setFeishuStatus(j.ID, "pending", "sending") {
 		return
 	}
-	if err := c.notifier().send(ctx, c.git.base, b, j, chatID); err != nil {
+	if err := c.notifier().send(ctx, c.git.base, b, j, repo); err != nil {
 		log.Printf("Feishu notification for %s: %v", j.ID, err)
 		c.setFeishuStatus(j.ID, "sending", "failed")
 		return
