@@ -25,6 +25,7 @@ Set these variables on the controller. Example hostnames are placeholders. Gener
 | Variable | Purpose |
 | --- | --- |
 | `REVIEW_GITEA_URL` | Trusted Gitea base URL, e.g. `https://git.example.org`. Subpaths are supported. |
+| `REVIEW_WEBHOOK_URL` | Optional override for the Gitea callback URL. For a separate HTTPS ingress, proxy only the webhook using `--webhook-listen 127.0.0.1:8096`. |
 | `REVIEW_GITEA_TOKEN` | Optional bootstrap credential. You can also save it in Connections. It should be restricted to enrolled repos. It needs repository admin access to manage hooks and permission to request reviewers. |
 | `REVIEW_PUBLIC_URL` | HTTPS address of the controller that Gitea and the Codex host can reach. Use the origin root. |
 | `REVIEW_ADMIN_PASSWORD` | Dashboard password. Browser username is `admin`. |

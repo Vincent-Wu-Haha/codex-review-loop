@@ -33,7 +33,7 @@ type controller struct {
 	pilotRepository  string
 	db               *store
 	git              gitea
-	publicURL        string
+	webhookURL       string
 	adminPassword    string
 	hookSecret       string
 	workers          map[string]string
@@ -224,7 +224,7 @@ func (c *controller) addRepo(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Gitea repository unavailable", http.StatusBadGateway)
 		return
 	}
-	if err := c.gitea().enableHook(r.Context(), name, c.publicURL+"/webhooks/gitea", c.hookSecret); err != nil {
+	if err := c.gitea().enableHook(r.Context(), name, c.webhookURL, c.hookSecret); err != nil {
 		http.Error(w, "unable to configure Gitea webhook", http.StatusBadGateway)
 		log.Printf("configure webhook: %v", err)
 		return
@@ -304,6 +304,7 @@ func (c *controller) webhook(w http.ResponseWriter, r *http.Request) {
 	if event == "" {
 		event = r.Header.Get("X-Gitea-Event")
 	}
+	log.Printf("authenticated Gitea webhook: event=%q", event)
 	expected := map[string]string{
 		"pull_request_review_comment":  "COMMENT",
 		"pull_request_comment":         "COMMENT",

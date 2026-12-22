@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -42,6 +43,7 @@ func run(ctx context.Context, args []string) error {
 func serve(ctx context.Context, args []string) error {
 	flags := flag.NewFlagSet("serve", flag.ContinueOnError)
 	listen := flags.String("listen", "127.0.0.1:8090", "HTTP listen address")
+	hookListen := flags.String("webhook-listen", "", "optional loopback listen address for webhook-only ingress")
 	tlsListen := flags.String("tls-listen", "", "optional additional HTTPS listen address")
 	tlsCert := flags.String("tls-cert", "", "PEM certificate for the HTTPS listener")
 	tlsKey := flags.String("tls-key", "", "PEM private key for the HTTPS listener")
@@ -60,6 +62,19 @@ func serve(ctx context.Context, args []string) error {
 	publicBase, err := parseBase(os.Getenv("REVIEW_PUBLIC_URL"))
 	if err != nil {
 		return fmt.Errorf("REVIEW_PUBLIC_URL: %w", err)
+	}
+	hookURL := publicBase + "/webhooks/gitea"
+	if value := os.Getenv("REVIEW_WEBHOOK_URL"); value != "" {
+		hookURL, err = parseBase(value)
+		if err != nil {
+			return fmt.Errorf("REVIEW_WEBHOOK_URL: %w", err)
+		}
+	}
+	if *hookListen != "" {
+		host, _, err := net.SplitHostPort(*hookListen)
+		if err != nil || !net.ParseIP(host).IsLoopback() {
+			return errors.New("--webhook-listen requires a loopback IP and port")
+		}
 	}
 	workers := map[string]string{}
 	if err := json.Unmarshal([]byte(os.Getenv("REVIEW_WORKERS")), &workers); err != nil || len(workers) == 0 {
@@ -98,7 +113,7 @@ func serve(ctx context.Context, args []string) error {
 		pilotRepository: pilot, secureAdmin: os.Getenv("REVIEW_SECURE_ADMIN") == "1",
 		feishu: feishu,
 		db:     db, git: gitea{giteaBase, os.Getenv("REVIEW_GITEA_TOKEN"), httpClient()},
-		publicURL: publicBase, adminPassword: used[0], hookSecret: used[1],
+		webhookURL: hookURL, adminPassword: used[0], hookSecret: used[1],
 		workers: workers, defaultReviewers: defaults, requireCI: os.Getenv("REVIEW_SKIP_CI") != "1",
 		ui: http.FileServer(http.Dir(*webDir)),
 	}
@@ -122,6 +137,14 @@ func serve(ctx context.Context, args []string) error {
 		httpsServer = newHTTPServer(*tlsListen, handler)
 		servers = append(servers, httpsServer)
 	}
+	var hookServer *http.Server
+	if *hookListen != "" {
+		mux := http.NewServeMux()
+		mux.HandleFunc("POST /{$}", c.webhook)
+		mux.HandleFunc("POST /review-loop-gitea-hook", c.webhook)
+		hookServer = newHTTPServer(*hookListen, mux)
+		servers = append(servers, hookServer)
+	}
 	stopped := make(chan error, len(servers))
 	go func() {
 		log.Printf("HTTP controller on %s", *listen)
@@ -131,6 +154,12 @@ func serve(ctx context.Context, args []string) error {
 		go func() {
 			log.Printf("HTTPS controller on %s", *tlsListen)
 			stopped <- httpsServer.ListenAndServeTLS(*tlsCert, *tlsKey)
+		}()
+	}
+	if hookServer != nil {
+		go func() {
+			log.Printf("webhook-only controller on %s", *hookListen)
+			stopped <- hookServer.ListenAndServe()
 		}()
 	}
 	var serveErr error

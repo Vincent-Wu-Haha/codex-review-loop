@@ -70,7 +70,7 @@ func TestReviewLifecycle(t *testing.T) {
 	}
 	c := &controller{
 		db: db, git: gitea{fake.URL, "gitea-test-token", httpClient()}, hookSecret: hook,
-		publicURL: "https://relay.example.org", adminPassword: "local-test-admin",
+		webhookURL: "https://relay.example.org/webhooks/gitea", adminPassword: "local-test-admin",
 		workers: map[string]string{"workstation": token}, requireCI: true,
 		ui: http.NotFoundHandler(),
 	}
