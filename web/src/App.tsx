@@ -1,7 +1,7 @@
 // Settings page adapted from the Astryx template.
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
-import {useCallback, useEffect, useState} from 'react';
+import {useCallback, useEffect, useRef, useState} from 'react';
 import type {FormEvent} from 'react';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
@@ -18,6 +18,7 @@ import {
   VStack,
 } from '@astryxdesign/core/Layout';
 import {List, ListItem} from '@astryxdesign/core/List';
+import {MultiSelector} from '@astryxdesign/core/MultiSelector';
 import {Selector} from '@astryxdesign/core/Selector';
 import {Tab, TabList} from '@astryxdesign/core/TabList';
 import {Table, proportional} from '@astryxdesign/core/Table';
@@ -31,6 +32,7 @@ type Repository = {
   Reviewers: string[] | null;
   FeishuChatID: string;
   FeishuChatName: string;
+  ReviewerLinks: Record<string, string> | null;
 };
 
 type ReviewJob = Record<string, unknown> & {
@@ -53,6 +55,14 @@ type Dashboard = {
 };
 
 type FeishuGroup = {chat_id: string; name: string};
+type ReviewerDirectory = {
+  Accounts: {login: string; full_name: string}[];
+  Members: {member_id: string; name: string}[];
+  Links: Record<string, string>;
+};
+
+const giteaValue = (login: string) => 'gitea:' + login;
+const memberValue = (id: string) => 'member:' + id;
 
 const sections = ['Repositories', 'Connections', 'Activity'];
 const labels: Record<string, string> = {
@@ -77,7 +87,11 @@ export default function App() {
   const [section, setSection] = useState(sections[0]);
   const [dashboard, setDashboard] = useState<Dashboard>();
   const [repository, setRepository] = useState('');
-  const [reviewers, setReviewers] = useState('');
+  const [reviewers, setReviewers] = useState<string[]>([]);
+  const [directory, setDirectory] = useState<ReviewerDirectory>();
+  const [reviewerLinks, setReviewerLinks] = useState<Record<string, string>>({});
+  const [loadingReviewers, setLoadingReviewers] = useState(false);
+  const reviewerRequest = useRef(0);
   const [groups, setGroups] = useState<FeishuGroup[]>();
   const [groupID, setGroupID] = useState('');
   const [loadingGroups, setLoadingGroups] = useState(false);
@@ -157,21 +171,83 @@ export default function App() {
     }
   }
 
+  function resetReviewerOptions() {
+    reviewerRequest.current++;
+    setLoadingReviewers(false);
+    setDirectory(undefined);
+    setReviewerLinks({});
+    setReviewers(value => value.map(selected => {
+      if (selected.startsWith('gitea:')) return selected;
+      const login = reviewerLinks[selected.slice('member:'.length)];
+      return login ? giteaValue(login) : '';
+    }).filter(Boolean));
+  }
+
+  async function loadReviewerOptions(nextRepo: string, nextGroup: string) {
+    if (!nextRepo.trim()) return;
+    const request = ++reviewerRequest.current;
+    setLoadingReviewers(true);
+    setStatus(undefined);
+    try {
+      const query = new URLSearchParams({repo: nextRepo, group: nextGroup});
+      const response = await fetch('/admin/reviewer-options?' + query);
+      if (!response.ok) throw new Error((await response.text()).trim());
+      const data = await response.json() as ReviewerDirectory;
+      if (request !== reviewerRequest.current) return;
+      setDirectory(data);
+      setReviewerLinks(data.Links);
+      setReviewers(value => value.map(selected => {
+        if (!selected.startsWith('gitea:')) return selected;
+        const login = selected.slice('gitea:'.length);
+        const match = data.Members.find(member => data.Links[member.member_id]?.toLowerCase() === login.toLowerCase());
+        return match ? memberValue(match.member_id) : selected;
+      }));
+    } catch (error) {
+      if (request !== reviewerRequest.current) return;
+      setStatus({kind:'error', message: error instanceof Error ? error.message : 'Unable to load reviewers.'});
+    } finally {
+      if (request === reviewerRequest.current) setLoadingReviewers(false);
+    }
+  }
+
+  const selectedMembers = reviewers.filter(value => value.startsWith('member:')).map(value => value.slice('member:'.length));
+  const unresolved = selectedMembers.some(id => !reviewerLinks[id]);
+  const activeMembers = directory?.Members ?? [];
+  const reviewerOptions = [
+    ...activeMembers.map(member => ({
+      value: memberValue(member.member_id),
+      label: reviewerLinks[member.member_id]
+        ? member.name + ' · @' + reviewerLinks[member.member_id]
+        : member.name || member.member_id,
+    })),
+    ...Array.from(new Set([
+      ...(directory?.Accounts ?? []).map(account => giteaValue(account.login)),
+      ...reviewers.filter(value => value.startsWith('gitea:')),
+    ])).map(value => ({value, label: '@' + value.slice('gitea:'.length) + ' · Gitea'})),
+  ];
+
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (saving || !repository.trim()) return;
+    if (saving || !repository.trim() || unresolved || loadingReviewers) return;
     setSaving(true);
     setStatus(undefined);
     try {
       const response = await fetch('/admin/repositories', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({Repository: repository, Reviewers: reviewers, FeishuChatID: groupID}),
+        body: JSON.stringify({
+          Repository: repository,
+          Reviewers: reviewers.filter(value => value.startsWith('gitea:')).map(value => value.slice('gitea:'.length)).join(','),
+          FeishuChatID: groupID,
+          ReviewerLinks: Object.fromEntries(selectedMembers.map(id => [id, reviewerLinks[id]])),
+        }),
       });
       if (!response.ok) throw new Error((await response.text()).trim());
       setStatus({kind: 'success', message: 'Repository enabled and webhook configured.'});
       setRepository('');
-      setReviewers('');
+      setReviewers([]);
+      setDirectory(undefined);
+      setReviewerLinks({});
       setGroupID('');
       await refresh();
     } catch (error) {
@@ -238,11 +314,11 @@ export default function App() {
                   </VStack>
                   <form onSubmit={save}>
                     <VStack gap={4}>
-                      <TextInput label="Gitea repository" value={repository} onChange={setRepository}
-                        placeholder="owner/repository" isRequired />
-                      <TextInput label="Delegated reviewers" value={reviewers} onChange={setReviewers}
-                        description="Comma-separated Gitea usernames. Leave empty to use requested reviewers or team defaults."
-                        isOptional />
+                      <TextInput label="Gitea repository" value={repository} onChange={value => {
+                        setRepository(value);
+                        resetReviewerOptions();
+                        setReviewers([]);
+                      }} placeholder="owner/repository" isRequired />
                       {dashboard?.FeishuGroupsAvailable ? (
                         <VStack gap={2}>
                           <HStack>
@@ -250,7 +326,11 @@ export default function App() {
                               type="button" onClick={() => void loadGroups()} isLoading={loadingGroups} />
                           </HStack>
                           {(groups || groupID) && (
-                            <Selector label="Feishu notification group" value={groupID} onChange={setGroupID}
+                            <Selector label="Feishu notification group" value={groupID} onChange={value => {
+                                resetReviewerOptions();
+                                setGroupID(value);
+                                void loadReviewerOptions(repository, value);
+                              }}
                               options={[
                                 {value: '', label: 'No group selected'},
                                 ...(groupID && !groups?.some(group => group.chat_id === groupID)
@@ -268,9 +348,34 @@ export default function App() {
                             : 'Connect a Feishu app on the controller to list the bot’s groups here.'}
                         </Text>
                       )}
+                      <VStack gap={2}>
+                        <MultiSelector label="Delegated reviewers" value={reviewers} onChange={setReviewers}
+                          options={reviewerOptions} hasSearch isOptional isLoading={loadingReviewers}
+                          placeholder="Select one or more reviewers"
+                          emptyText="Load available reviewers to make a selection."
+                          description={groupID
+                            ? 'Select Feishu group members. Link each selected member to a Gitea account once.'
+                            : 'Select a Feishu group or load eligible Gitea reviewers.'} />
+                        <HStack>
+                          <Button label={groupID ? 'Load group members' : 'Load Gitea reviewers'}
+                            type="button" isDisabled={!repository.trim() || dashboard?.GiteaReady === false}
+                            isLoading={loadingReviewers}
+                            onClick={() => void loadReviewerOptions(repository, groupID)} />
+                        </HStack>
+                      </VStack>
+                      {selectedMembers.map(id => (
+                        <Selector key={id} label={'Gitea account for ' + (activeMembers.find(m => m.member_id === id)?.name || id)}
+                          value={reviewerLinks[id] ?? ''} onChange={login => setReviewerLinks(links => ({...links, [id]: login}))}
+                          options={(directory?.Accounts ?? []).map(account => ({
+                            value: account.login,
+                            label: account.full_name ? account.full_name + ' · @' + account.login : '@' + account.login,
+                          }))}
+                          placeholder="Link a Gitea account" hasSearch isRequired />
+                      ))}
                       <HStack>
                         <Button label="Enable repository" variant="primary" type="submit"
-                          isDisabled={!repository.trim() || dashboard?.GiteaReady === false} isLoading={saving} />
+                          isDisabled={!repository.trim() || dashboard?.GiteaReady === false || unresolved || loadingReviewers}
+                          isLoading={saving} />
                       </HStack>
                     </VStack>
                   </form>
@@ -293,9 +398,11 @@ export default function App() {
                           ].filter(Boolean).join(' · ')}
                           onClick={() => {
                             setRepository(repo.Name);
-                            setReviewers(repo.Reviewers?.join(', ') ?? '');
+                            resetReviewerOptions();
+                            setReviewers((repo.Reviewers ?? []).map(giteaValue));
                             setGroupID(repo.FeishuChatID ?? '');
                             setStatus(undefined);
+                            void loadReviewerOptions(repo.Name, repo.FeishuChatID ?? '');
                           }} />
                       ))}
                     </List>

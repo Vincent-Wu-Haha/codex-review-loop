@@ -16,6 +16,7 @@ type repository struct {
 	DefaultBranch  string
 	FeishuChatID   string
 	FeishuChatName string
+	ReviewerLinks  map[string]string
 }
 
 type binding struct {

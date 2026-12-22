@@ -69,6 +69,7 @@ func (c *controller) routes() http.Handler {
 	})
 	mux.Handle("GET /admin/state", c.admin(http.HandlerFunc(c.view)))
 	mux.Handle("GET /admin/feishu/groups", c.admin(http.HandlerFunc(c.feishuGroups)))
+	mux.Handle("GET /admin/reviewer-options", c.admin(http.HandlerFunc(c.reviewerOptions)))
 	mux.Handle("POST /admin/settings", c.admin(http.HandlerFunc(c.saveSettings)))
 	mux.Handle("POST /admin/repositories", c.admin(http.HandlerFunc(c.addRepo)))
 	mux.HandleFunc("POST /webhooks/gitea", c.webhook)
@@ -188,7 +189,10 @@ func (c *controller) addRepo(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Gitea access has not been configured on the controller", http.StatusServiceUnavailable)
 		return
 	}
-	var input struct{ Repository, Reviewers, FeishuChatID string }
+	var input struct {
+		Repository, Reviewers, FeishuChatID string
+		ReviewerLinks                       map[string]string
+	}
 	if !readJSON(w, r, &input) {
 		return
 	}
@@ -196,6 +200,11 @@ func (c *controller) addRepo(w http.ResponseWriter, r *http.Request) {
 	users, err := reviewersFrom(input.Reviewers)
 	if !repoName.MatchString(name) || err != nil {
 		http.Error(w, "use owner/repository and comma-separated Gitea usernames", http.StatusBadRequest)
+		return
+	}
+	users, err = c.resolveReviewerLinks(r.Context(), name, input.FeishuChatID, input.ReviewerLinks, users)
+	if err != nil {
+		http.Error(w, "unable to save selected reviewers: "+err.Error(), http.StatusBadRequest)
 		return
 	}
 	groupName := ""
@@ -230,7 +239,24 @@ func (c *controller) addRepo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := c.db.update(func(s *state) error {
-		s.Repositories[name] = repository{ID: result.ID, Name: name, Reviewers: users, DefaultBranch: result.DefaultBranch, FeishuChatID: input.FeishuChatID, FeishuChatName: groupName}
+		previous := s.Repositories[name]
+		links := previous.ReviewerLinks
+		if links == nil {
+			links = map[string]string{}
+		}
+		for id, login := range input.ReviewerLinks {
+			links[id] = login
+		}
+		s.Repositories[name] = repository{ID: result.ID, Name: name, Reviewers: users, DefaultBranch: result.DefaultBranch, FeishuChatID: input.FeishuChatID, FeishuChatName: groupName, ReviewerLinks: links}
+		if !slices.Equal(previous.Reviewers, users) {
+			for key, b := range s.Bindings {
+				if b.Repository == name && !b.Closed {
+					b.Reviewers = nil
+					b.Requested = false
+					s.Bindings[key] = b
+				}
+			}
+		}
 		return nil
 	}); err != nil {
 		http.Error(w, "unable to save repository", http.StatusInternalServerError)

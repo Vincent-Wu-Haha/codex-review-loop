@@ -44,7 +44,7 @@ Expose the controller through an HTTPS reverse proxy that preserves the request 
 
 ## Configure Feishu delivery
 
-Open **Connections** using HTTPS or an SSH tunnel. Save your existing enterprise app bot's App ID and App Secret. Grant the app group-information read access and permission to send as the bot. In **Repositories**, click **Load Feishu groups**, pick an eligible group and save the repository. Group names and IDs come from the bot's own group memberships.
+Open **Connections** using HTTPS or an SSH tunnel. Save your existing enterprise app bot's App ID and App Secret. Grant the app group-information read access and permission to send as the bot. In **Repositories**, click **Load Feishu groups**, pick an eligible group and save the repository. Group names and IDs come from the bot's own group memberships. After selecting a group, multi-select its members under **Delegated reviewers**. Link each selected member to an eligible Gitea account once. Saved links are reused for the repository.
 
 A custom group webhook can instead be saved with its signing secret, if signing is enabled. This fallback sends to that one fixed group. Optional direct reviewer messages use `REVIEW_FEISHU_REVIEWERS`, a JSON map from Gitea usernames to the same Feishu application's open IDs. A repository's selected group takes precedence. Bot credentials entered in the dashboard stay in the controller's private state file.
 
