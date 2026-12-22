@@ -42,10 +42,16 @@ func run(ctx context.Context, args []string) error {
 func serve(ctx context.Context, args []string) error {
 	flags := flag.NewFlagSet("serve", flag.ContinueOnError)
 	listen := flags.String("listen", "127.0.0.1:8090", "HTTP listen address")
+	tlsListen := flags.String("tls-listen", "", "optional additional HTTPS listen address")
+	tlsCert := flags.String("tls-cert", "", "PEM certificate for the HTTPS listener")
+	tlsKey := flags.String("tls-key", "", "PEM private key for the HTTPS listener")
 	stateFile := flags.String("state", "state.json", "state file in a writable directory")
 	webDir := flags.String("web", "web/dist", "built Astryx dashboard directory")
 	if err := flags.Parse(args); err != nil {
 		return err
+	}
+	if *tlsListen != "" && (*tlsCert == "" || *tlsKey == "") {
+		return errors.New("--tls-listen requires --tls-cert and --tls-key")
 	}
 	giteaBase, err := parseBase(os.Getenv("REVIEW_GITEA_URL"))
 	if err != nil {
@@ -108,21 +114,43 @@ func serve(ctx context.Context, args []string) error {
 			}
 		}
 	}()
-	server := &http.Server{
-		Addr: *listen, Handler: c.routes(), ReadHeaderTimeout: 5 * time.Second,
+	handler := c.routes()
+	httpServer := newHTTPServer(*listen, handler)
+	servers := []*http.Server{httpServer}
+	var httpsServer *http.Server
+	if *tlsListen != "" {
+		httpsServer = newHTTPServer(*tlsListen, handler)
+		servers = append(servers, httpsServer)
+	}
+	stopped := make(chan error, len(servers))
+	go func() {
+		log.Printf("HTTP controller on %s", *listen)
+		stopped <- httpServer.ListenAndServe()
+	}()
+	if httpsServer != nil {
+		go func() {
+			log.Printf("HTTPS controller on %s", *tlsListen)
+			stopped <- httpsServer.ListenAndServeTLS(*tlsCert, *tlsKey)
+		}()
+	}
+	var serveErr error
+	select {
+	case <-ctx.Done():
+	case serveErr = <-stopped:
+	}
+	drain, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for _, server := range servers {
+		serveErr = errors.Join(serveErr, server.Shutdown(drain))
+	}
+	return serveErr
+}
+
+func newHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr: addr, Handler: handler, ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout: 15 * time.Second, WriteTimeout: 60 * time.Second, IdleTimeout: time.Minute,
 	}
-	go func() {
-		<-ctx.Done()
-		drain, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = server.Shutdown(drain)
-	}()
-	log.Printf("dashboard on %s", *listen)
-	if err := server.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
-		return err
-	}
-	return nil
 }
 
 type workerClient struct {
