@@ -17,6 +17,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -41,6 +42,7 @@ type controller struct {
 	requireCI        bool
 	ui               http.Handler
 	feishu           *feishuNotifier
+	repositoryWrites sync.Mutex
 }
 
 type registerInput struct {
@@ -157,10 +159,11 @@ func (c *controller) view(w http.ResponseWriter, _ *http.Request) {
 		Jobs                  []job
 		Bound                 int
 		GiteaReady            bool
+		GiteaURL              string
 		FeishuReady           bool
 		FeishuGroupsAvailable bool
 		PilotRepository       string
-	}{snapshot.Repositories, jobs, len(snapshot.Bindings), c.gitea().token != "", feishu != nil, feishu != nil && feishu.appID != "", c.pilotRepository})
+	}{snapshot.Repositories, jobs, len(snapshot.Bindings), c.gitea().token != "", c.git.base, feishu != nil, feishu != nil && feishu.appID != "", c.pilotRepository})
 }
 
 func reviewersFrom(input string) ([]string, error) {
@@ -190,8 +193,8 @@ func (c *controller) addRepo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var input struct {
-		Repository, Reviewers, FeishuChatID string
-		ReviewerLinks                       map[string]string
+		Mode, Repository, Reviewers, FeishuChatID string
+		ReviewerLinks                             map[string]string
 	}
 	if !readJSON(w, r, &input) {
 		return
@@ -200,6 +203,28 @@ func (c *controller) addRepo(w http.ResponseWriter, r *http.Request) {
 	users, err := reviewersFrom(input.Reviewers)
 	if !repoName.MatchString(name) || err != nil {
 		http.Error(w, "use owner/repository and comma-separated Gitea usernames", http.StatusBadRequest)
+		return
+	}
+	c.repositoryWrites.Lock()
+	defer c.repositoryWrites.Unlock()
+	if r.Context().Err() != nil {
+		return
+	}
+	_, exists := c.db.snapshot().Repositories[name]
+	switch input.Mode {
+	case "":
+	case "create":
+		if exists {
+			http.Error(w, "repository already connected", http.StatusConflict)
+			return
+		}
+	case "update":
+		if !exists {
+			http.Error(w, "repository is not connected", http.StatusNotFound)
+			return
+		}
+	default:
+		http.Error(w, "repository mode must be create or update", http.StatusBadRequest)
 		return
 	}
 	users, err = c.resolveReviewerLinks(r.Context(), name, input.FeishuChatID, input.ReviewerLinks, users)

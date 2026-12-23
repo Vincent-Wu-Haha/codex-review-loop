@@ -9,9 +9,85 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
+
+func TestRepositoryCreateAndUpdate(t *testing.T) {
+	var hookWrites atomic.Int32
+	git := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "GET /git/api/v1/repos/example/project":
+			jsonResponse(w, map[string]int{"id": 7})
+		case "GET /git/api/v1/repos/example/project/hooks":
+			if hookWrites.Load() > 0 {
+				jsonResponse(w, []any{map[string]any{
+					"id": 9, "config": map[string]string{"url": "https://relay.example.org/webhooks/gitea"},
+				}})
+			} else {
+				jsonResponse(w, []any{})
+			}
+		case "POST /git/api/v1/repos/example/project/hooks", "PATCH /git/api/v1/repos/example/project/hooks/9":
+			hookWrites.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			t.Errorf("unexpected Gitea request %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer git.Close()
+
+	db, err := openStore(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &controller{
+		db: db, git: gitea{git.URL + "/git", "gitea-test-token", git.Client()},
+		webhookURL: "https://relay.example.org/webhooks/gitea", adminPassword: "local-test-admin",
+		ui: http.NotFoundHandler(),
+	}
+	handler := c.routes()
+	send := func(method, endpoint, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, endpoint, strings.NewReader(body))
+		req.SetBasicAuth("admin", c.adminPassword)
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, req)
+		return response
+	}
+	const endpoint = "/admin/repositories"
+	const update = `{"Mode":"update","Repository":"example/project","Reviewers":"editor"}`
+	if got := send("POST", endpoint, update); got.Code != http.StatusNotFound {
+		t.Fatalf("update of absent repository returned %d: %s", got.Code, got.Body)
+	}
+
+	results := make(chan int, 2)
+	for _, name := range []string{"example/project", git.URL + "/git/Example/project.git"} {
+		go func() {
+			results <- send("POST", endpoint, `{"Mode":"create","Repository":"`+name+`","Reviewers":"reviewer"}`).Code
+		}()
+	}
+	codes := []int{<-results, <-results}
+	slices.Sort(codes)
+	if !slices.Equal(codes, []int{http.StatusNoContent, http.StatusConflict}) || hookWrites.Load() != 1 {
+		t.Fatalf("concurrent creates returned %v and performed %d webhook writes", codes, hookWrites.Load())
+	}
+	if got := send("POST", endpoint, update); got.Code != http.StatusNoContent {
+		t.Fatalf("update returned %d: %s", got.Code, got.Body)
+	}
+	var dashboard struct {
+		GiteaURL     string
+		Repositories map[string]repository
+	}
+	response := send("GET", "/admin/state", "")
+	if err := json.Unmarshal(response.Body.Bytes(), &dashboard); err != nil {
+		t.Fatal(err)
+	}
+	if dashboard.GiteaURL != git.URL+"/git" || !slices.Equal(dashboard.Repositories["example/project"].Reviewers, []string{"editor"}) {
+		t.Fatalf("dashboard did not include the Gitea base URL and updated repository: %+v", dashboard)
+	}
+}
 
 func TestReviewLifecycle(t *testing.T) {
 	const (
