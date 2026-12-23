@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -42,10 +43,17 @@ func run(ctx context.Context, args []string) error {
 func serve(ctx context.Context, args []string) error {
 	flags := flag.NewFlagSet("serve", flag.ContinueOnError)
 	listen := flags.String("listen", "127.0.0.1:8090", "HTTP listen address")
+	hookListen := flags.String("webhook-listen", "", "optional loopback listen address for webhook-only ingress")
+	tlsListen := flags.String("tls-listen", "", "optional additional HTTPS listen address")
+	tlsCert := flags.String("tls-cert", "", "PEM certificate for the HTTPS listener")
+	tlsKey := flags.String("tls-key", "", "PEM private key for the HTTPS listener")
 	stateFile := flags.String("state", "state.json", "state file in a writable directory")
 	webDir := flags.String("web", "web/dist", "built Astryx dashboard directory")
 	if err := flags.Parse(args); err != nil {
 		return err
+	}
+	if *tlsListen != "" && (*tlsCert == "" || *tlsKey == "") {
+		return errors.New("--tls-listen requires --tls-cert and --tls-key")
 	}
 	giteaBase, err := parseBase(os.Getenv("REVIEW_GITEA_URL"))
 	if err != nil {
@@ -55,13 +63,26 @@ func serve(ctx context.Context, args []string) error {
 	if err != nil {
 		return fmt.Errorf("REVIEW_PUBLIC_URL: %w", err)
 	}
+	hookURL := publicBase + "/webhooks/gitea"
+	if value := os.Getenv("REVIEW_WEBHOOK_URL"); value != "" {
+		hookURL, err = parseBase(value)
+		if err != nil {
+			return fmt.Errorf("REVIEW_WEBHOOK_URL: %w", err)
+		}
+	}
+	if *hookListen != "" {
+		host, _, err := net.SplitHostPort(*hookListen)
+		if err != nil || !net.ParseIP(host).IsLoopback() {
+			return errors.New("--webhook-listen requires a loopback IP and port")
+		}
+	}
 	workers := map[string]string{}
 	if err := json.Unmarshal([]byte(os.Getenv("REVIEW_WORKERS")), &workers); err != nil || len(workers) == 0 {
 		return errors.New("REVIEW_WORKERS must be a JSON object of host IDs and tokens")
 	}
 	used := []string{os.Getenv("REVIEW_ADMIN_PASSWORD"), os.Getenv("REVIEW_WEBHOOK_SECRET")}
-	if len(used[0]) < 24 || len(used[1]) < 24 || used[0] == used[1] || os.Getenv("REVIEW_GITEA_TOKEN") == "" {
-		return errors.New("configure a Gitea token and distinct admin and webhook secrets of at least 24 characters")
+	if len(used[0]) < 24 || len(used[1]) < 24 || used[0] == used[1] {
+		return errors.New("configure distinct admin and webhook secrets of at least 24 characters")
 	}
 	for host, token := range workers {
 		if !userName.MatchString(host) || len(token) < 24 || slices.Contains(used, token) {
@@ -80,9 +101,19 @@ func serve(ctx context.Context, args []string) error {
 	if _, err := os.Stat(*webDir + "/index.html"); err != nil {
 		return fmt.Errorf("dashboard missing: run npm ci and npm run build in web: %w", err)
 	}
+	feishu, err := feishuFromEnv()
+	if err != nil {
+		return err
+	}
+	pilot := strings.ToLower(os.Getenv("REVIEW_PILOT_REPOSITORY"))
+	if pilot != "" && !repoName.MatchString(pilot) {
+		return errors.New("REVIEW_PILOT_REPOSITORY must use owner/repository format")
+	}
 	c := &controller{
-		db: db, git: gitea{giteaBase, os.Getenv("REVIEW_GITEA_TOKEN"), httpClient()},
-		publicURL: publicBase, adminPassword: used[0], hookSecret: used[1],
+		pilotRepository: pilot, secureAdmin: os.Getenv("REVIEW_SECURE_ADMIN") == "1",
+		feishu: feishu,
+		db:     db, git: gitea{giteaBase, os.Getenv("REVIEW_GITEA_TOKEN"), httpClient()},
+		webhookURL: hookURL, adminPassword: used[0], hookSecret: used[1],
 		workers: workers, defaultReviewers: defaults, requireCI: os.Getenv("REVIEW_SKIP_CI") != "1",
 		ui: http.FileServer(http.Dir(*webDir)),
 	}
@@ -98,21 +129,57 @@ func serve(ctx context.Context, args []string) error {
 			}
 		}
 	}()
-	server := &http.Server{
-		Addr: *listen, Handler: c.routes(), ReadHeaderTimeout: 5 * time.Second,
+	handler := c.routes()
+	httpServer := newHTTPServer(*listen, handler)
+	servers := []*http.Server{httpServer}
+	var httpsServer *http.Server
+	if *tlsListen != "" {
+		httpsServer = newHTTPServer(*tlsListen, handler)
+		servers = append(servers, httpsServer)
+	}
+	var hookServer *http.Server
+	if *hookListen != "" {
+		mux := http.NewServeMux()
+		mux.HandleFunc("POST /{$}", c.webhook)
+		mux.HandleFunc("POST /review-loop-gitea-hook", c.webhook)
+		hookServer = newHTTPServer(*hookListen, mux)
+		servers = append(servers, hookServer)
+	}
+	stopped := make(chan error, len(servers))
+	go func() {
+		log.Printf("HTTP controller on %s", *listen)
+		stopped <- httpServer.ListenAndServe()
+	}()
+	if httpsServer != nil {
+		go func() {
+			log.Printf("HTTPS controller on %s", *tlsListen)
+			stopped <- httpsServer.ListenAndServeTLS(*tlsCert, *tlsKey)
+		}()
+	}
+	if hookServer != nil {
+		go func() {
+			log.Printf("webhook-only controller on %s", *hookListen)
+			stopped <- hookServer.ListenAndServe()
+		}()
+	}
+	var serveErr error
+	select {
+	case <-ctx.Done():
+	case serveErr = <-stopped:
+	}
+	drain, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for _, server := range servers {
+		serveErr = errors.Join(serveErr, server.Shutdown(drain))
+	}
+	return serveErr
+}
+
+func newHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr: addr, Handler: handler, ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout: 15 * time.Second, WriteTimeout: 60 * time.Second, IdleTimeout: time.Minute,
 	}
-	go func() {
-		<-ctx.Done()
-		drain, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = server.Shutdown(drain)
-	}()
-	log.Printf("dashboard on %s", *listen)
-	if err := server.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
-		return err
-	}
-	return nil
 }
 
 type workerClient struct {

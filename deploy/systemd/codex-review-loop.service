@@ -1,0 +1,18 @@
+[Unit]
+Description=Codex Review Loop controller
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/codex-review-loop/controller.env
+WorkingDirectory=%h/.local/share/codex-review-loop
+ExecStart=%h/.local/share/codex-review-loop/current/codex-review-loop serve --listen 0.0.0.0:8091 --state %h/.local/share/codex-review-loop/state.json --web %h/.local/share/codex-review-loop/current/web
+Restart=on-failure
+RestartSec=3s
+NoNewPrivileges=yes
+PrivateTmp=yes
+UMask=0077
+
+[Install]
+WantedBy=default.target

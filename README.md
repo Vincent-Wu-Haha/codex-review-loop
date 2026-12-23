@@ -25,19 +25,30 @@ Set these variables on the controller. Example hostnames are placeholders. Gener
 | Variable | Purpose |
 | --- | --- |
 | `REVIEW_GITEA_URL` | Trusted Gitea base URL, e.g. `https://git.example.org`. Subpaths are supported. |
-| `REVIEW_GITEA_TOKEN` | Credential restricted to enrolled repos. It needs repository admin access to manage hooks and permission to request reviewers. |
+| `REVIEW_WEBHOOK_URL` | Optional override for the Gitea callback URL. For a separate HTTPS ingress, proxy only the webhook using `--webhook-listen 127.0.0.1:8096`. |
+| `REVIEW_GITEA_TOKEN` | Optional bootstrap credential. You can also save it in Connections. It should be restricted to enrolled repos. It needs repository admin access to manage hooks and permission to request reviewers. |
 | `REVIEW_PUBLIC_URL` | HTTPS address of the controller that Gitea and the Codex host can reach. Use the origin root. |
 | `REVIEW_ADMIN_PASSWORD` | Dashboard password. Browser username is `admin`. |
 | `REVIEW_WEBHOOK_SECRET` | Dedicated Gitea webhook secret. The dashboard configures it on the hook. |
 | `REVIEW_WORKERS` | JSON map of host IDs to distinct worker tokens, e.g. `{"workstation":"<worker token>"}`. |
 | `REVIEW_DEFAULT_REVIEWERS` | Optional comma-separated fallback Gitea usernames. |
+| `REVIEW_PILOT_REPOSITORY` | Optional default repository for the dashboard. A token entered in Connections must be able to administer this repository. |
+| `REVIEW_SECURE_ADMIN` | Set to `1` to permit admin and worker requests only over direct TLS or through a loopback proxy or SSH tunnel. |
 | `REVIEW_SKIP_CI` | Set to `1` for repositories without commit status checks. Default waits for success. |
 
 ```sh
 codex-review-loop serve --listen 127.0.0.1:8090 --state state.json --web web/dist
 ```
 
-Expose the controller through an HTTPS reverse proxy that preserves the request host. Use one controller instance and a private data directory for the state file. Gitea must allow delivery to the controller's address. Open the dashboard, enter `owner/repository` or its Gitea URL, and click **Enable repository**. Explicit reviewer usernames take precedence. Otherwise the loop uses reviewers Gitea already assigned, including applicable CODEOWNERS, then the configured default.
+Expose the controller through an HTTPS reverse proxy that preserves the request host, or add `--tls-listen ADDRESS --tls-cert PATH --tls-key PATH` to serve HTTPS directly alongside the HTTP webhook listener. Use one controller instance and a private data directory for the state file. Gitea must allow delivery to the controller's address. Open the dashboard, enter `owner/repository` or its Gitea URL, and click **Enable repository**. Explicit reviewer usernames take precedence. Otherwise the loop uses reviewers Gitea already assigned, including applicable CODEOWNERS, then the configured default.
+
+## Configure Feishu delivery
+
+Open **Connections** using HTTPS or an SSH tunnel. Save your existing enterprise app bot's App ID and App Secret. Grant the app group-information read access and permission to send as the bot. In **Repositories**, click **Load Feishu groups**, pick an eligible group and save the repository. Group names and IDs come from the bot's own group memberships. After selecting a group, multi-select its members under **Delegated reviewers**. Link each selected member to an eligible Gitea account once. Saved links are reused for the repository.
+
+A custom group webhook can instead be saved with its signing secret, if signing is enabled. This fallback sends to that one fixed group. Optional direct reviewer messages use `REVIEW_FEISHU_REVIEWERS`, a JSON map from Gitea usernames to the same Feishu application's open IDs. A repository's selected group takes precedence. Bot credentials entered in the dashboard stay in the controller's private state file.
+
+The controller sends an initial Feishu group notification after requesting review for a ready PR, and sends a re-review notification when a fix passes CI. Group notifications mention reviewers whose Feishu accounts are linked. The Activity page shows the delivery status. An ambiguous delivery is left visible for inspection to avoid sending the same group notification twice.
 
 ## Connect a Codex session
 
@@ -63,7 +74,7 @@ Omit `--thread` when `CODEX_THREAD_ID` is available. A draft gets its first revi
 - Jobs wait in durable storage while a worker is offline. A dispatched job stays visible until its original session reports a result. Inspect the worker log and resume the bound session if automatic resume fails. Dispatch is intentionally not retried automatically after an ambiguous handoff.
 - The worker queues job IDs and fixed instructions. Review content is fetched separately when the session reads the job. Keep the automation on repositories and reviewer accounts your team trusts, and keep the originating session's repository permissions scoped to the requested work.
 - Only non-default PR branches in the same repository are supported. A moved head supersedes pending feedback for that commit. Normal push semantics prevent overwriting newer remote commits. Repository approvals and merge permissions remain under Gitea.
-- This release uses one shared admin dashboard for a trusted team, with individually scoped host tokens. Gitea is the review notification channel. Feishu delivery and hosted GitHub PR support are not included.
+- This release uses one shared admin dashboard for a trusted team, with individually scoped host tokens. The review provider is Gitea.
 
 ## Verify
 

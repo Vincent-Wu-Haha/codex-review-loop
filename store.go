@@ -10,35 +10,55 @@ import (
 )
 
 type repository struct {
-	ID            int64
-	Name          string
-	Reviewers     []string
-	DefaultBranch string
+	ID             int64
+	Name           string
+	Reviewers      []string
+	DefaultBranch  string
+	FeishuChatID   string
+	FeishuChatName string
+	ReviewerLinks  map[string]string
+}
+
+type feishuDelivery struct {
+	Status    string
+	MessageID string
+	Mentions  int
 }
 
 type binding struct {
-	Repository string
-	Number     int
-	Host       string
-	Thread     string
-	Branch     string
-	Reviewers  []string
-	Requested  bool
-	Closed     bool
+	Repository    string
+	Number        int
+	Host          string
+	Thread        string
+	Branch        string
+	Reviewers     []string
+	Requested     bool
+	InitialNotice feishuDelivery
+	Closed        bool
 }
 
 type job struct {
-	ID        string
-	Binding   string
-	ReviewID  int64
-	Reviewer  string
-	BaseSHA   string
-	Status    string
-	CreatedAt time.Time
-	NewSHA    string
+	ID           string
+	Binding      string
+	ReviewID     int64
+	Reviewer     string
+	BaseSHA      string
+	Status       string
+	CreatedAt    time.Time
+	NewSHA       string
+	FeishuStatus string
+}
+
+type settings struct {
+	GiteaToken       string
+	FeishuAppID      string
+	FeishuAppSecret  string
+	FeishuWebhookURL string
+	FeishuSignSecret string
 }
 
 type state struct {
+	Settings     settings
 	Repositories map[string]repository
 	Bindings     map[string]binding
 	Jobs         map[string]job
