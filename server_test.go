@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestRepositoryCreateAndUpdate(t *testing.T) {
@@ -25,11 +26,28 @@ func TestRepositoryCreateAndUpdate(t *testing.T) {
 			if hookWrites.Load() > 0 {
 				jsonResponse(w, []any{map[string]any{
 					"id": 9, "config": map[string]string{"url": "https://relay.example.org/webhooks/gitea"},
+					"events": []string{"release", "pull_request_review"}, "branch_filter": "main",
 				}})
 			} else {
 				jsonResponse(w, []any{})
 			}
 		case "POST /git/api/v1/repos/example/project/hooks", "PATCH /git/api/v1/repos/example/project/hooks/9":
+			var received struct {
+				Events       []string
+				BranchFilter string `json:"branch_filter"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&received); err != nil {
+				t.Error(err)
+			}
+			expected := []string{"pull_request_review", "pull_request_sync"}
+			filter := ""
+			if r.Method == "PATCH" {
+				expected = append(expected, "release")
+				filter = "main"
+			}
+			if !slices.Equal(received.Events, expected) || received.BranchFilter != filter {
+				t.Errorf("unexpected hook %s configuration: %+v", r.Method, received)
+			}
 			hookWrites.Add(1)
 			w.WriteHeader(http.StatusNoContent)
 		default:
@@ -302,5 +320,113 @@ func TestAuthorPushWaitsForLatestHeadCI(t *testing.T) {
 	c.reconcile(t.Context())
 	if got := db.snapshot().Jobs["new"]; got.Status != "review_requested" || requests.Load() != 1 || db.snapshot().Jobs["old"].Status != "stale" {
 		t.Fatalf("latest head should receive one re-review: %+v, %d requests", got, requests.Load())
+	}
+}
+
+func TestSyncWebhookChecksBoundPRBeforePoll(t *testing.T) {
+	const repo = "example/project"
+	key := bindingKey(repo, 42)
+	base := strings.Repeat("a", 40)
+	latest := strings.Repeat("b", 40)
+	var checks, pendingChecks, requests atomic.Int32
+	var green atomic.Bool
+	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch strings.TrimPrefix(r.URL.Path, "/api/v1/repos/"+repo) {
+		case "/pulls/42":
+			checks.Add(1)
+			jsonResponse(w, map[string]any{"state": "open", "head": map[string]any{
+				"ref": "work", "sha": latest, "repo": map[string]int{"id": 7},
+			}})
+		case "/commits/" + latest + "/status":
+			status := "pending"
+			if green.Load() {
+				status = "success"
+			} else {
+				pendingChecks.Add(1)
+			}
+			jsonResponse(w, map[string]string{"state": status})
+		case "/pulls/42/requested_reviewers":
+			requests.Add(1)
+			w.WriteHeader(http.StatusCreated)
+		default:
+			t.Errorf("unexpected Gitea request: %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer fake.Close()
+	db, err := openStore(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.update(func(s *state) error {
+		s.Repositories[repo] = repository{ID: 7, Name: repo, DefaultBranch: "main"}
+		s.Bindings[key] = binding{Repository: repo, Number: 42, Branch: "work", Requested: true}
+		s.Jobs["job"] = job{ID: "job", Binding: key, Reviewer: "reviewer", BaseSHA: base, Status: "dispatched"}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	c := &controller{db: db, git: gitea{fake.URL, "token", fake.Client()}, requireCI: true,
+		hookSecret: "fixture-secret", reconcileWake: make(chan struct{}, 1)}
+	send := func(payload string, signed bool, want int) {
+		t.Helper()
+		req := httptest.NewRequest("POST", "/webhooks/gitea", strings.NewReader(payload))
+		req.Header.Set("X-Gitea-Event", "pull_request")
+		req.Header.Set("X-Gitea-Event-Type", "pull_request_sync")
+		if signed {
+			digest := hmac.New(sha256.New, []byte(c.hookSecret))
+			digest.Write([]byte(payload))
+			req.Header.Set("X-Gitea-Signature", hex.EncodeToString(digest.Sum(nil)))
+		}
+		w := httptest.NewRecorder()
+		c.webhook(w, req)
+		if w.Code != want {
+			t.Fatalf("sync webhook returned %d, want %d: %s", w.Code, want, w.Body)
+		}
+	}
+	payload := `{"action":"synchronized","number":42,"repository":{"id":7,"full_name":"example/project"},
+		"sender":{"id":1,"login":"author"},"commit_id":"` + base + `"}`
+	send(payload, false, http.StatusUnauthorized)
+	send(strings.ReplaceAll(payload, `"id":7`, `"id":9`), true, http.StatusNoContent)
+	send(strings.ReplaceAll(payload, `"number":42`, `"number":43`), true, http.StatusNoContent)
+	send(strings.ReplaceAll(payload, `"action":"synchronized"`, `"action":"edited"`), true, http.StatusNoContent)
+	if len(c.reconcilePending) != 0 {
+		t.Fatal("invalid or unrelated deliveries queued a reconciliation")
+	}
+	send(payload, true, http.StatusAccepted)
+	send(payload, true, http.StatusAccepted)
+	if len(c.reconcilePending) != 1 {
+		t.Fatal("duplicate sync deliveries should coalesce")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c.runReconciler(ctx, time.Hour)
+	}()
+	defer func() { cancel(); <-done }()
+	await := func(status string, minimumChecks int32) {
+		t.Helper()
+		timeout := time.Now().Add(3 * time.Second)
+		for time.Now().Before(timeout) {
+			if j := db.snapshot().Jobs["job"]; j.Status == status && j.NewSHA == latest &&
+				checks.Load() >= minimumChecks && pendingChecks.Load() > 0 {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+		t.Fatalf("wanted %s on verified latest head, got %+v", status, db.snapshot().Jobs["job"])
+	}
+	await("waiting_for_ci", 1)
+	if requests.Load() != 0 {
+		t.Fatal("requested re-review while CI was pending")
+	}
+	green.Store(true)
+	send(payload, true, http.StatusAccepted)
+	await("review_requested", 3)
+	send(payload, true, http.StatusAccepted)
+	await("review_requested", 4)
+	if requests.Load() != 1 {
+		t.Fatalf("duplicate deliveries produced %d re-review requests", requests.Load())
 	}
 }
