@@ -216,6 +216,7 @@ func TestReviewLifecycle(t *testing.T) {
 	send("POST", endpoint, `{"Status":"updated","SHA":"`+newSHA+`"}`, "worker", 409)
 	head = newSHA
 	send("POST", endpoint, `{"Status":"updated","SHA":"`+newSHA+`"}`, "worker", 204)
+	send("POST", endpoint, `{"Status":"updated","SHA":"`+newSHA+`"}`, "worker", 204)
 	c.reconcile(context.Background())
 	if reviewRequests != 1 {
 		t.Fatal("re-review was requested before CI passed")
@@ -225,5 +226,81 @@ func TestReviewLifecycle(t *testing.T) {
 	c.reconcile(context.Background())
 	if reviewRequests != 2 || c.db.snapshot().Jobs[task.Job.ID].Status != "review_requested" {
 		t.Fatal("expected one re-review request after passing CI")
+	}
+}
+
+func TestAuthorPushWaitsForLatestHeadCI(t *testing.T) {
+	const name = "example/project"
+	const key = name + "#42"
+	base := strings.Repeat("a", 40)
+	first := strings.Repeat("b", 40)
+	latest := strings.Repeat("c", 40)
+	var head atomic.Value
+	head.Store(base)
+	var green atomic.Bool
+	var requests atomic.Int32
+	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch strings.TrimPrefix(r.URL.Path, "/api/v1/repos/"+name) {
+		case "/pulls/42":
+			jsonResponse(w, map[string]any{
+				"state": "open", "user": identity{1, "author"},
+				"head": map[string]any{"ref": "work", "sha": head.Load(), "repo": map[string]int{"id": 7}},
+			})
+		case "/commits/" + first + "/status":
+			jsonResponse(w, map[string]string{"state": "pending"})
+		case "/commits/" + latest + "/status":
+			status := "pending"
+			if green.Load() {
+				status = "success"
+			}
+			jsonResponse(w, map[string]string{"state": status})
+		case "/pulls/42/requested_reviewers":
+			var body struct{ Reviewers []string }
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || !slices.Equal(body.Reviewers, []string{"reviewer"}) {
+				t.Errorf("unexpected reviewers: %v, %v", body.Reviewers, err)
+			}
+			requests.Add(1)
+			w.WriteHeader(http.StatusCreated)
+		default:
+			t.Errorf("unexpected Gitea request: %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer fake.Close()
+	path := filepath.Join(t.TempDir(), "state.json")
+	db, err := openStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = db.update(func(s *state) error {
+		s.Repositories[name] = repository{ID: 7, Name: name, DefaultBranch: "main"}
+		s.Bindings[key] = binding{Repository: name, Number: 42, Branch: "work", Requested: true}
+		s.Jobs["old"] = job{ID: "old", Binding: key, ReviewID: 4, Reviewer: "reviewer", BaseSHA: base, Status: "queued"}
+		s.Jobs["new"] = job{ID: "new", Binding: key, ReviewID: 5, Reviewer: "reviewer", BaseSHA: base, Status: "dispatched"}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &controller{db: db, git: gitea{fake.URL, "token", fake.Client()}, requireCI: true}
+	c.reconcile(t.Context())
+	if got := db.snapshot().Jobs["new"].Status; got != "dispatched" {
+		t.Fatalf("unchanged head changed job to %q", got)
+	}
+	head.Store(first)
+	c.reconcile(t.Context())
+	if got := db.snapshot().Jobs["new"]; got.Status != "waiting_for_ci" || got.NewSHA != first || requests.Load() != 0 {
+		t.Fatalf("first push did not wait for CI: %+v, %d requests", got, requests.Load())
+	}
+	head.Store(latest)
+	c.reconcile(t.Context())
+	if got := db.snapshot().Jobs["new"]; got.Status != "waiting_for_ci" || got.NewSHA != latest || requests.Load() != 0 {
+		t.Fatalf("second push did not switch CI heads: %+v, %d requests", got, requests.Load())
+	}
+	green.Store(true)
+	c.reconcile(t.Context())
+	c.reconcile(t.Context())
+	if got := db.snapshot().Jobs["new"]; got.Status != "review_requested" || requests.Load() != 1 || db.snapshot().Jobs["old"].Status != "stale" {
+		t.Fatalf("latest head should receive one re-review: %+v, %d requests", got, requests.Load())
 	}
 }

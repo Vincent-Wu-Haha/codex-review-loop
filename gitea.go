@@ -6,7 +6,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -58,6 +61,38 @@ func httpClient() *http.Client {
 			return http.ErrUseLastResponse
 		},
 	}
+}
+
+func giteaHTTPClient(base, address string) (*http.Client, error) {
+	client := httpClient()
+	if address == "" {
+		return client, nil
+	}
+	ip, err := netip.ParseAddr(address)
+	if err != nil || ip.Zone() != "" {
+		return nil, fmt.Errorf("REVIEW_GITEA_ADDRESS must be an IP address")
+	}
+	u, err := url.Parse(base)
+	if err != nil || u.Scheme != "https" {
+		return nil, fmt.Errorf("REVIEW_GITEA_ADDRESS requires an HTTPS Gitea URL")
+	}
+	port := u.Port()
+	if port == "" {
+		port = "443"
+	}
+	origin := net.JoinHostPort(u.Hostname(), port)
+	target := net.JoinHostPort(ip.String(), port)
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	dial := transport.DialContext
+	transport.Proxy = nil
+	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		if !strings.EqualFold(address, origin) {
+			return nil, fmt.Errorf("unexpected Gitea origin %q", address)
+		}
+		return dial(ctx, network, target)
+	}
+	client.Transport = transport
+	return client, nil
 }
 
 func request(ctx context.Context, client *http.Client, method, target, authorization string, input, output any) error {

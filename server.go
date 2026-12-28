@@ -318,6 +318,7 @@ func (c *controller) bind(w http.ResponseWriter, r *http.Request) {
 	b := binding{Repository: name, Number: input.Number, Host: host, Thread: input.Thread}
 	pr, err := c.gitea().pull(r.Context(), b)
 	if err != nil {
+		log.Printf("verify binding for %s: %v", bindingKey(name, input.Number), err)
 		http.Error(w, "unable to verify pull request", http.StatusBadGateway)
 		return
 	}
@@ -553,6 +554,10 @@ func (c *controller) result(w http.ResponseWriter, r *http.Request) {
 	}
 	err := c.db.update(func(s *state) error {
 		current := s.Jobs[j.ID]
+		if input.Status == "updated" && current.NewSHA == input.SHA &&
+			(current.Status == "waiting_for_ci" || current.Status == "review_requested") {
+			return errEmpty
+		}
 		if current.Status != "dispatched" {
 			return errors.New("job no longer accepts a result")
 		}
@@ -564,7 +569,7 @@ func (c *controller) result(w http.ResponseWriter, r *http.Request) {
 		s.Jobs[j.ID] = current
 		return nil
 	})
-	if err != nil {
+	if err != nil && !errors.Is(err, errEmpty) {
 		http.Error(w, err.Error(), http.StatusConflict)
 		return
 	}
@@ -607,8 +612,9 @@ func (c *controller) reconcile(ctx context.Context) {
 			if j.Binding != key {
 				continue
 			}
+			j = c.observeReviewHead(j, pr.Head.SHA)
 			if j.Status == "waiting_for_ci" {
-				c.rereview(ctx, b, pr, j)
+				c.rereview(ctx, b, j)
 			}
 			if j.Status == "review_requested" && j.FeishuStatus == "pending" {
 				if pr.Head.SHA != j.NewSHA {
@@ -619,6 +625,53 @@ func (c *controller) reconcile(ctx context.Context) {
 			}
 		}
 	}
+}
+
+// A push from the author or a maintainer can supersede feedback before a worker reports a result.
+func (c *controller) observeReviewHead(j job, head string) job {
+	switch j.Status {
+	case "queued", "dispatched", "needs_attention", "stale":
+		if head == j.BaseSHA || j.NewSHA != "" {
+			return j
+		}
+	case "waiting_for_ci":
+		if head == j.NewSHA {
+			return j
+		}
+	default:
+		return j
+	}
+	updated := j
+	err := c.db.update(func(s *state) error {
+		if s.Jobs[j.ID] != j || s.Bindings[j.Binding].Closed {
+			return errEmpty
+		}
+		updated.Status = "waiting_for_ci"
+		updated.NewSHA = head
+		if head == j.BaseSHA {
+			updated.Status = "stale"
+		}
+		for _, other := range s.Jobs {
+			if other.ID == j.ID || other.Binding != j.Binding || !strings.EqualFold(other.Reviewer, j.Reviewer) {
+				continue
+			}
+			if other.BaseSHA == head || (other.NewSHA == head &&
+				(other.Status == "waiting_for_ci" || other.Status == "review_requested")) ||
+				other.CreatedAt.After(j.CreatedAt) || (other.CreatedAt.Equal(j.CreatedAt) && other.ReviewID > j.ReviewID) {
+				updated.Status = "stale"
+				break
+			}
+		}
+		s.Jobs[j.ID] = updated
+		return nil
+	})
+	if err != nil {
+		if !errors.Is(err, errEmpty) {
+			log.Printf("persist observed head for %s: %v", j.ID, err)
+		}
+		return job{}
+	}
+	return updated
 }
 
 func (c *controller) closeBinding(key string) {
@@ -717,11 +770,7 @@ func (c *controller) notifyInitialReview(ctx context.Context, key string, b bind
 	}
 }
 
-func (c *controller) rereview(ctx context.Context, b binding, pr pullRequest, j job) {
-	if pr.Head.SHA != j.NewSHA {
-		c.finishJob(j.ID, "stale")
-		return
-	}
+func (c *controller) rereview(ctx context.Context, b binding, j job) {
 	if c.requireCI {
 		var combined struct{ State string }
 		if err := c.gitea().call(ctx, "GET", b.Repository+"/commits/"+j.NewSHA+"/status", nil, &combined); err != nil {
@@ -731,6 +780,16 @@ func (c *controller) rereview(ctx context.Context, b binding, pr pullRequest, j 
 		if combined.State != "success" {
 			return
 		}
+	}
+	pr, err := c.gitea().pull(ctx, b)
+	if err != nil {
+		log.Printf("verify re-review head for %s: %v", j.ID, err)
+		return
+	}
+	snapshot := c.db.snapshot()
+	if snapshot.Jobs[j.ID] != j || pr.Head.SHA != j.NewSHA || pr.Draft ||
+		!validPull(pr, snapshot.Repositories[b.Repository], b.Branch) {
+		return
 	}
 	alreadyRequested := slices.ContainsFunc(pr.RequestedReviewers, func(u identity) bool {
 		return strings.EqualFold(j.Reviewer, u.Login)

@@ -25,6 +25,7 @@ Set these variables on the controller. Example hostnames are placeholders. Gener
 | Variable | Purpose |
 | --- | --- |
 | `REVIEW_GITEA_URL` | Trusted Gitea base URL, e.g. `https://git.example.org`. Subpaths are supported. |
+| `REVIEW_GITEA_ADDRESS` | Optional IP address for a deployment with a direct route to the same HTTPS Gitea service. The URL supplies the port, TLS server name, certificate identity, and links. Only the controller's Gitea client uses this address. |
 | `REVIEW_WEBHOOK_URL` | Optional override for the Gitea callback URL. For a separate HTTPS ingress, proxy only the webhook using `--webhook-listen 127.0.0.1:8096`. |
 | `REVIEW_GITEA_TOKEN` | Optional bootstrap credential. You can also save it in Connections. It should be restricted to enrolled repos. It needs repository admin access to manage hooks and permission to request reviewers. |
 | `REVIEW_PUBLIC_URL` | HTTPS address of the controller that Gitea and the Codex host can reach. Use the origin root. |
@@ -71,6 +72,7 @@ Omit `--thread` when `CODEX_THREAD_ID` is available. A draft gets its first revi
 ## Operation
 
 - The controller validates the signed webhook and confirms the eligible reviewer, PR, commit, and review through the Gitea API. Jobs are keyed by the Gitea review ID and dispatched one at a time per session.
+- The controller also polls bound PRs. When a maintainer or the author pushes a new head after recorded feedback, the controller waits for CI on that head and requests re-review. Further pushes before re-review move the CI check to the latest head. This does not replay the old feedback against the new commit. PRs without a binding or recorded feedback do not enter this re-review flow.
 - Jobs wait in durable storage while a worker is offline. A dispatched job stays visible until its original session reports a result. Inspect the worker log and resume the bound session if automatic resume fails. Dispatch is intentionally not retried automatically after an ambiguous handoff.
 - The worker queues job IDs and fixed instructions. Review content is fetched separately when the session reads the job. Keep the automation on repositories and reviewer accounts your team trusts, and keep the originating session's repository permissions scoped to the requested work.
 - Only non-default PR branches in the same repository are supported. A moved head supersedes pending feedback for that commit. Normal push semantics prevent overwriting newer remote commits. Repository approvals and merge permissions remain under Gitea.
