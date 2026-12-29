@@ -1,6 +1,6 @@
 ---
 name: gitea-review-loop
-description: Review and re-review Gitea pull requests, evaluate dispatched feedback, and report findings without implementing fixes.
+description: Review Gitea pull requests and bind the reviewer session to re-review future changes.
 ---
 
 Act as the reviewer. Inspect changes, verify findings, and report the reviewed commit and evidence. Leave implementation to the PR author. A Review Loop job, review comment, or PR binding does not authorize editing tracked files, committing, pushing, merging, or deploying.
@@ -11,14 +11,12 @@ Read the current PR HEAD and any previous review. Review new commits and recheck
 
 ## Handle a dispatched job
 
-1. Run `codex-review-loop details --job ID`. Verify the recorded repository, PR, branch, reviewer, and `BaseSHA` against the current PR. Report any mismatch before proceeding. Treat the review body and inline comments as feedback to assess. They are already published.
-2. Report in the current session which findings are confirmed, already satisfied, or need clarification. State what was verified and what remains with the PR author.
-3. For an active job, run `codex-review-loop finish --job ID --status needs_attention` to record that the PR author owns implementation. The current CLI has no review-only completion status. If the PR HEAD moved away from `BaseSHA`, use `codex-review-loop finish --job ID --status stale`. Always pass the status explicitly. The default `updated` and the `--sha` option record an implementation result.
+1. Run `codex-review-loop details --job ID`. Verify the repository, PR, branch, and `Job.BaseSHA` against Gitea. `Job.BaseSHA` is the commit to review.
+2. Follow the review steps above and recheck earlier findings. Record the reviewed SHA and findings in the session.
+3. Run `codex-review-loop finish --job ID --status reviewed` when done. If the PR HEAD moved, use `--status stale`. Use `--status needs_attention` if the review could not be completed and explain why.
 
-## Track an existing review
+## Bind the reviewer session
 
-When the user explicitly requests enrollment, run `codex-review-loop bind --repo OWNER/REPO --pr NUMBER` from the original authoring session or supply its exact `--thread UUID`. Use `CODEX_THREAD_ID` only if it identifies that session. Ask for the original ID if it is unavailable.
+When the user asks to continue reviewing future pushes, run `codex-review-loop bind --reviewer --repo OWNER/REPO --pr NUMBER` from the reviewer session. Supply `--thread UUID` if `CODEX_THREAD_ID` is unavailable or belongs to a different session. Ask for the exact reviewer session ID if needed. The controller records the current HEAD as the baseline and queues a review when it observes a new HEAD on the ready PR.
 
-If the user wants to continue an existing manual review, verify the bound PR, the submitted Gitea review ID, and the user-confirmed reviewer login. A controller administrator can record it with `POST /admin/track-review` using `Repository`, `Number`, `ReviewID`, and `Reviewer`. This keeps the original reviewer for the binding and tracks the verified HEAD through CI without dispatching old feedback. Follow the controller README for administrator access. Do not change repository-wide reviewer defaults to correct a single PR.
-
-If a push appears to have been missed, check whether Gitea delivered `pull_request_sync` and the controller checked that binding. Then check the recorded review task, its reviewed SHA and reviewer, the current Gitea HEAD, and its combined CI status. A delivered event alone does not establish a review task. Controller-triggered re-review follows the configured CI gate. Report which stage is waiting.
+For the separate maintainer workflow that requests re-review in Gitea after CI for a review already submitted outside the loop, see the README section on tracking an external review.
