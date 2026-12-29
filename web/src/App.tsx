@@ -27,6 +27,7 @@ import {Table, pixel, proportional} from '@astryxdesign/core/Table';
 import type {TableColumn} from '@astryxdesign/core/Table';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {TextInput} from '@astryxdesign/core/TextInput';
+import {ReviewerMappings} from './ReviewerMappings';
 
 type Repository = {
   ID: number;
@@ -73,6 +74,7 @@ const labels: Record<string, string> = {
   awaiting_update: 'Waiting for author update',
   waiting_for_ci: 'Waiting for CI',
   needs_attention: 'Needs attention',
+  ready_for_review: 'Ready for direct review',
   review_requested: 'Review requested',
   stale: 'Superseded',
 };
@@ -493,7 +495,10 @@ export default function App() {
                 )}
               </VStack>
             ) : section === sections[1] ? (
-              <form onSubmit={saveConnections}>
+              <VStack gap={4}>
+                <ReviewerMappings ready={Boolean(dashboard?.GiteaReady && dashboard.FeishuGroupsAvailable)} />
+                <Divider />
+                <form onSubmit={saveConnections}>
                 <VStack gap={4}>
                   <Grid columns={{minWidth: 320}} gap={10}>
                     <VStack gap={1}>
@@ -539,7 +544,8 @@ export default function App() {
                       isLoading={savingConnections} isDisabled={!(giteaToken || appID || hookURL)} />
                   </HStack>
                 </VStack>
-              </form>
+                </form>
+              </VStack>
             ) : (
               <VStack gap={2}>
                 <Heading level={2}>Review activity</Heading>

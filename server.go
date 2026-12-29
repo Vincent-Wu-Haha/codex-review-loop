@@ -39,6 +39,7 @@ type controller struct {
 	hookSecret       string
 	workers          map[string]string
 	defaultReviewers []string
+	directReviewers  []string
 	requireCI        bool
 	ui               http.Handler
 	feishu           *feishuNotifier
@@ -75,6 +76,11 @@ func (c *controller) routes() http.Handler {
 	mux.Handle("GET /admin/state", c.admin(http.HandlerFunc(c.view)))
 	mux.Handle("GET /admin/feishu/groups", c.admin(http.HandlerFunc(c.feishuGroups)))
 	mux.Handle("GET /admin/reviewer-options", c.admin(http.HandlerFunc(c.reviewerOptions)))
+	mux.Handle("GET /admin/reviewer-mappings", c.admin(http.HandlerFunc(c.listReviewerMappings)))
+	mux.Handle("GET /admin/reviewer-mappings/gitea-users", c.admin(http.HandlerFunc(c.searchMappingGiteaUsers)))
+	mux.Handle("POST /admin/reviewer-mappings/feishu-users", c.admin(http.HandlerFunc(c.searchMappingFeishuUsers)))
+	mux.Handle("PUT /admin/reviewer-mappings/{login}", c.admin(http.HandlerFunc(c.saveReviewerMapping)))
+	mux.Handle("DELETE /admin/reviewer-mappings/{login}", c.admin(http.HandlerFunc(c.deleteReviewerMapping)))
 	mux.Handle("POST /admin/settings", c.admin(http.HandlerFunc(c.saveSettings)))
 	mux.Handle("POST /admin/repositories", c.admin(http.HandlerFunc(c.addRepo)))
 	mux.Handle("POST /admin/track-review", c.admin(http.HandlerFunc(c.trackReview)))
@@ -585,7 +591,7 @@ func (c *controller) result(w http.ResponseWriter, r *http.Request) {
 	err := c.db.update(func(s *state) error {
 		current := s.Jobs[j.ID]
 		if input.Status == "updated" && current.NewSHA == input.SHA &&
-			(current.Status == "waiting_for_ci" || current.Status == "review_requested") {
+			(current.Status == "waiting_for_ci" || current.Status == "review_requested" || current.Status == "ready_for_review") {
 			return errEmpty
 		}
 		if current.Status != "dispatched" {
@@ -701,7 +707,9 @@ func (c *controller) reconcileBinding(ctx context.Context, key string) {
 			c.rereview(ctx, b, j)
 		}
 		if j.Status == "review_requested" && j.FeishuStatus == "pending" {
-			if pr.Head.SHA != j.NewSHA {
+			if loginIn(c.directReviewers, j.Reviewer) {
+				c.setFeishuStatus(j.ID, "pending", "skipped")
+			} else if pr.Head.SHA != j.NewSHA {
 				c.setFeishuStatus(j.ID, "pending", "superseded")
 			} else {
 				c.notifyReviewer(ctx, b, j)
@@ -717,7 +725,7 @@ func (c *controller) observeReviewHead(j job, head string) job {
 		if head == j.BaseSHA || j.NewSHA != "" {
 			return j
 		}
-	case "waiting_for_ci":
+	case "waiting_for_ci", "ready_for_review":
 		if head == j.NewSHA {
 			return j
 		}
@@ -741,7 +749,7 @@ func (c *controller) observeReviewHead(j job, head string) job {
 				continue
 			}
 			if other.BaseSHA == head || (other.NewSHA == head &&
-				(other.Status == "waiting_for_ci" || other.Status == "review_requested")) ||
+				(other.Status == "waiting_for_ci" || other.Status == "review_requested" || other.Status == "ready_for_review")) ||
 				other.CreatedAt.After(j.CreatedAt) || (other.CreatedAt.Equal(j.CreatedAt) && other.ReviewID > j.ReviewID) {
 				updated.Status = "stale"
 				break
@@ -807,7 +815,8 @@ func (c *controller) assign(ctx context.Context, key string, b binding, pr pullR
 		return
 	}
 	needed := slices.DeleteFunc(slices.Clone(users), func(login string) bool {
-		return slices.ContainsFunc(pr.RequestedReviewers, func(u identity) bool { return strings.EqualFold(u.Login, login) })
+		return loginIn(c.directReviewers, login) ||
+			slices.ContainsFunc(pr.RequestedReviewers, func(u identity) bool { return strings.EqualFold(u.Login, login) })
 	})
 	if err := c.gitea().requestReview(ctx, b, needed); err != nil {
 		log.Printf("request review for %s: %v", key, err)
@@ -829,6 +838,12 @@ func (c *controller) notifyInitialReview(ctx context.Context, key string, b bind
 		!(notifier.hookURL != "" || (notifier.appID != "" && repo.FeishuChatID != "")) {
 		return
 	}
+	recipients := slices.DeleteFunc(slices.Clone(b.Reviewers), func(login string) bool {
+		return loginIn(c.directReviewers, login)
+	})
+	if len(recipients) == 0 {
+		return
+	}
 	if err := c.db.update(func(s *state) error {
 		current := s.Bindings[key]
 		if current.Closed || current.ReviewerOverride != "" || !current.Requested || current.InitialNotice.Status != "" ||
@@ -842,6 +857,7 @@ func (c *controller) notifyInitialReview(ctx context.Context, key string, b bind
 		log.Printf("persist initial Feishu notification for %s: %v", key, err)
 		return
 	}
+	b.Reviewers = recipients
 	receipt, err := notifier.sendInitialReview(ctx, c.git.base, b, repo, sha)
 	receipt.Status = "sent"
 	if err != nil {
@@ -889,6 +905,10 @@ func (c *controller) rereview(ctx context.Context, b binding, j job) {
 			c.finishJob(j.ID, "stale")
 			return
 		}
+	}
+	if loginIn(c.directReviewers, j.Reviewer) {
+		c.finishJob(j.ID, "ready_for_review")
+		return
 	}
 	// Gitea's PR summary can list past reviewers. The request API deduplicates an active request.
 	if err := c.gitea().requestReview(ctx, b, []string{j.Reviewer}); err != nil {
@@ -967,8 +987,9 @@ func (c *controller) gitea() gitea {
 }
 
 func (c *controller) notifier() *feishuNotifier {
-	config := c.db.snapshot().Settings
-	if config.FeishuAppID == "" && config.FeishuWebhookURL == "" {
+	snapshot := c.db.snapshot()
+	config := snapshot.Settings
+	if config.FeishuAppID == "" && config.FeishuWebhookURL == "" && len(snapshot.ReviewerMappings) == 0 {
 		return c.feishu
 	}
 	n := &feishuNotifier{client: httpClient(), apiBase: "https://open.feishu.cn/open-apis"}
@@ -980,6 +1001,14 @@ func (c *controller) notifier() *feishuNotifier {
 	}
 	if config.FeishuWebhookURL != "" {
 		n.hookURL, n.hookSecret = config.FeishuWebhookURL, config.FeishuSignSecret
+	}
+	n.centralRecipients = make(map[string]string, len(snapshot.ReviewerMappings))
+	n.centralOwners = make(map[string]string, len(snapshot.ReviewerMappings))
+	for login, link := range snapshot.ReviewerMappings {
+		if n.appID != "" && link.AppID == n.appID {
+			n.centralRecipients[login] = link.MemberID
+			n.centralOwners[link.MemberID] = login
+		}
 	}
 	return n
 }

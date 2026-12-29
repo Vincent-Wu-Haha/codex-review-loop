@@ -42,12 +42,16 @@ func (n *feishuNotifier) groupMembers(ctx context.Context, group string) ([]grou
 	if n == nil || n.appID == "" {
 		return nil, errors.New("configure a Feishu app to read group members")
 	}
-	if !strings.HasPrefix(group, "oc_") || !userName.MatchString(group) {
-		return nil, errors.New("invalid Feishu group ID")
-	}
 	token, err := n.appToken(ctx)
 	if err != nil {
 		return nil, err
+	}
+	return n.groupMembersWithToken(ctx, token, group)
+}
+
+func (n *feishuNotifier) groupMembersWithToken(ctx context.Context, token, group string) ([]groupMember, error) {
+	if !strings.HasPrefix(group, "oc_") || !userName.MatchString(group) {
+		return nil, errors.New("invalid Feishu group ID")
 	}
 	all := []groupMember{}
 	seen := map[string]bool{}
@@ -67,7 +71,7 @@ func (n *feishuNotifier) groupMembers(ctx context.Context, group string) ([]grou
 			return nil, err
 		}
 		all = append(all, slices.DeleteFunc(response.Data.Items, func(member groupMember) bool {
-			return member.IsAgent || !strings.HasPrefix(member.ID, "ou_") || !userName.MatchString(member.ID)
+			return member.IsAgent || !validFeishuMemberID(member.ID)
 		})...)
 		if !response.Data.More {
 			return all, nil
@@ -78,6 +82,35 @@ func (n *feishuNotifier) groupMembers(ctx context.Context, group string) ([]grou
 		}
 		seen[page] = true
 	}
+}
+
+func (n *feishuNotifier) botVisibleUsers(ctx context.Context) (map[string]groupMember, error) {
+	token, err := n.appToken(ctx)
+	if err != nil {
+		return nil, err
+	}
+	groups, err := n.groupsWithToken(ctx, token)
+	if err != nil {
+		return nil, err
+	}
+	users := make(map[string]groupMember)
+	seen := make(map[string]bool)
+	for _, group := range groups {
+		if seen[group.ID] {
+			continue
+		}
+		seen[group.ID] = true
+		members, err := n.groupMembersWithToken(ctx, token, group.ID)
+		if err != nil {
+			return nil, err
+		}
+		for _, member := range members {
+			if users[member.ID].Name == "" {
+				users[member.ID] = member
+			}
+		}
+	}
+	return users, nil
 }
 
 func (c *controller) reviewerOptions(w http.ResponseWriter, r *http.Request) {
@@ -101,23 +134,15 @@ func (c *controller) reviewerOptions(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "unable to load Feishu group members; check the bot's group access and permissions", http.StatusBadGateway)
 			return
 		}
-		eligible := map[string]string{}
-		for _, a := range accounts {
-			eligible[strings.ToLower(a.Login)] = a.Login
-		}
 		repoConfig := c.db.snapshot().Repositories[repo]
+		memberIDs := map[string]bool{}
 		for _, m := range members {
-			login := repoConfig.ReviewerLinks[m.ID]
-			if login == "" {
-				for account, id := range notifier.recipients {
-					if id == m.ID {
-						login = account
-						break
-					}
-				}
-			}
-			if account := eligible[strings.ToLower(login)]; account != "" {
-				links[m.ID] = account
+			memberIDs[m.ID] = true
+		}
+		for _, account := range accounts {
+			id := notifier.reviewerOpenID(account.Login, repoConfig)
+			if memberIDs[id] && (links[id] == "" || notifier.centralRecipients[strings.ToLower(account.Login)] == id) {
+				links[id] = account.Login
 			}
 		}
 	}

@@ -25,6 +25,8 @@ type feishuNotifier struct {
 	hookURL, hookSecret       string
 	apiBase, appID, appSecret string
 	recipients                map[string]string
+	centralRecipients         map[string]string
+	centralOwners             map[string]string
 }
 
 func feishuFromEnv() (*feishuNotifier, error) {
@@ -64,7 +66,24 @@ func feishuFromEnv() (*feishuNotifier, error) {
 }
 
 func (n *feishuNotifier) canNotify(reviewer, groupID string) bool {
-	return n != nil && ((n.appID != "" && groupID != "") || n.hookURL != "" || n.recipients[strings.ToLower(reviewer)] != "")
+	return n != nil && ((n.appID != "" && groupID != "") || n.hookURL != "" || n.reviewerOpenID(reviewer, repository{}) != "")
+}
+
+func (n *feishuNotifier) reviewerOpenID(login string, repo repository) string {
+	key := strings.ToLower(login)
+	if id := n.centralRecipients[key]; id != "" {
+		return id
+	}
+	for id, linked := range repo.ReviewerLinks {
+		if strings.EqualFold(login, linked) && n.centralOwners[id] == "" {
+			return id
+		}
+	}
+	id := n.recipients[key]
+	if n.centralOwners[id] != "" {
+		return ""
+	}
+	return id
 }
 
 func feishuHookSignature(timestamp, secret string) string {
@@ -138,6 +157,37 @@ func (n *feishuNotifier) appToken(ctx context.Context) (string, error) {
 	return result.Token, nil
 }
 
+func (n *feishuNotifier) openIDByEmail(ctx context.Context, email string) (string, error) {
+	token, err := n.appToken(ctx)
+	if err != nil {
+		return "", err
+	}
+	var response struct {
+		Data struct {
+			Users []struct {
+				Email string `json:"email"`
+				ID    string `json:"user_id"`
+			} `json:"user_list"`
+		} `json:"data"`
+	}
+	err = n.call(ctx, http.MethodPost, n.apiBase+"/contact/v3/users/batch_get_id?user_id_type=open_id", token,
+		map[string][]string{"emails": {email}}, &response)
+	if err != nil {
+		return "", err
+	}
+	var id string
+	for _, user := range response.Data.Users {
+		if !strings.EqualFold(user.Email, email) || !strings.HasPrefix(user.ID, "ou_") || !userName.MatchString(user.ID) {
+			continue
+		}
+		if id != "" && id != user.ID {
+			return "", errors.New("Feishu returned multiple identities for one email")
+		}
+		id = user.ID
+	}
+	return id, nil
+}
+
 type feishuGroup struct {
 	ID   string `json:"chat_id"`
 	Name string `json:"name"`
@@ -148,8 +198,13 @@ func (n *feishuNotifier) groups(ctx context.Context) ([]feishuGroup, error) {
 	if err != nil {
 		return nil, err
 	}
+	return n.groupsWithToken(ctx, token)
+}
+
+func (n *feishuNotifier) groupsWithToken(ctx context.Context, token string) ([]feishuGroup, error) {
 	groups := []feishuGroup{}
 	page := ""
+	seen := map[string]bool{}
 	for {
 		endpoint := n.apiBase + "/im/v1/chats?page_size=100&page_token=" + url.QueryEscape(page)
 		var result struct {
@@ -166,10 +221,11 @@ func (n *feishuNotifier) groups(ctx context.Context) ([]feishuGroup, error) {
 		if !result.Data.More {
 			return groups, nil
 		}
-		if result.Data.Next == "" || result.Data.Next == page {
+		if result.Data.Next == "" || seen[result.Data.Next] {
 			return nil, errors.New("invalid Feishu group pagination")
 		}
 		page = result.Data.Next
+		seen[page] = true
 	}
 }
 
@@ -181,7 +237,7 @@ func (n *feishuNotifier) send(ctx context.Context, gitBase string, b binding, j 
 	message := fmt.Sprintf("Review Loop · Ready for re-review\n%s#%d\nReviewer: %s\nCommit: %s\n%s/%s/pulls/%d",
 		b.Repository, b.Number, j.Reviewer, j.NewSHA, gitBase, b.Repository, b.Number)
 	text := map[string]string{"text": message}
-	if recipient := n.recipients[strings.ToLower(j.Reviewer)]; recipient != "" {
+	if recipient := n.reviewerOpenID(j.Reviewer, repository{}); recipient != "" {
 		_, err := n.sendAppMessage(ctx, recipient, "open_id", "text", text, gitBase+"/rereview/"+j.ID+"/"+j.NewSHA)
 		return err
 	}
@@ -206,13 +262,7 @@ func (n *feishuNotifier) sendReviewGroup(ctx context.Context, gitBase string, b 
 		if index > 0 {
 			people = append(people, map[string]string{"tag": "text", "text": ", "})
 		}
-		openID := n.recipients[strings.ToLower(login)]
-		for member, linked := range repo.ReviewerLinks {
-			if strings.EqualFold(linked, login) {
-				openID = member
-				break
-			}
-		}
+		openID := n.reviewerOpenID(login, repo)
 		if strings.HasPrefix(openID, "ou_") && userName.MatchString(openID) {
 			people = append(people, map[string]string{"tag": "at", "user_id": openID})
 		} else {

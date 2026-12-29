@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -64,6 +65,15 @@ func httpClient() *http.Client {
 	}
 }
 
+type httpResponseError struct {
+	method, path string
+	status       int
+}
+
+func (e httpResponseError) Error() string {
+	return fmt.Sprintf("%s %s returned HTTP %d", e.method, e.path, e.status)
+}
+
 func giteaHTTPClient(base, address string) (*http.Client, error) {
 	client := httpClient()
 	if address == "" {
@@ -120,7 +130,7 @@ func request(ctx context.Context, client *http.Client, method, target, authoriza
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("%s %s returned HTTP %d", method, req.URL.Path, resp.StatusCode)
+		return httpResponseError{method, req.URL.Path, resp.StatusCode}
 	}
 	if output == nil || resp.StatusCode == http.StatusNoContent {
 		return nil
@@ -130,6 +140,24 @@ func request(ctx context.Context, client *http.Client, method, target, authoriza
 
 func (g gitea) call(ctx context.Context, method, path string, input, output any) error {
 	return request(ctx, g.client, method, g.base+"/api/v1/repos/"+path, "token "+g.token, input, output)
+}
+
+func (g gitea) user(ctx context.Context, login string) (identity, error) {
+	var user identity
+	err := g.readUserDirectory(ctx, "/users/"+url.PathEscape(login), &user)
+	return user, err
+}
+
+func (g gitea) readUserDirectory(ctx context.Context, path string, result any) error {
+	target := g.base + "/api/v1" + path
+	// Gitea can expose public profiles without granting read:user to the repository token.
+	err := request(ctx, g.client, http.MethodGet, target, "", nil, result)
+	var status httpResponseError
+	if g.token != "" && errors.As(err, &status) && (status.status == http.StatusUnauthorized ||
+		status.status == http.StatusForbidden || status.status == http.StatusNotFound) {
+		return request(ctx, g.client, http.MethodGet, target, "token "+g.token, nil, result)
+	}
+	return err
 }
 
 func pullPath(repo string, number int) string {

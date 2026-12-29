@@ -33,6 +33,7 @@ Set these variables on the controller. Example hostnames are placeholders. Gener
 | `REVIEW_WEBHOOK_SECRET` | Dedicated Gitea webhook secret. The dashboard configures it on the hook. |
 | `REVIEW_WORKERS` | JSON map of host IDs to distinct worker tokens, e.g. `{"workstation":"<worker token>"}`. |
 | `REVIEW_DEFAULT_REVIEWERS` | Optional comma-separated fallback Gitea usernames. |
+| `REVIEW_DIRECT_REVIEWERS` | Optional comma-separated Gitea usernames whose reviews are handled directly. Review Loop accepts their feedback and tracks updated commits through CI. It skips assigning these users in Gitea and sending them Feishu reminders. |
 | `REVIEW_PILOT_REPOSITORY` | Optional default repository for the dashboard. A token entered in Connections must be able to administer this repository. |
 | `REVIEW_SECURE_ADMIN` | Set to `1` to permit admin and worker requests only over direct TLS or through a loopback proxy or SSH tunnel. |
 | `REVIEW_SKIP_CI` | Set to `1` for repositories without commit status checks. Default waits for success. |
@@ -47,9 +48,11 @@ Expose the controller through an HTTPS reverse proxy that preserves the request 
 
 Open **Connections** using HTTPS or an SSH tunnel. Save your existing enterprise app bot's App ID and App Secret. Grant the app group-information read access and permission to send as the bot. In **Repositories**, click **Load Feishu groups**, pick an eligible group and save the repository. Group names and IDs come from the bot's own group memberships. After selecting a group, multi-select its members under **Delegated reviewers**. Link each selected member to an eligible Gitea account once. Saved links are reused for the repository.
 
+Use **Connections → Gitea ↔ Feishu mappings** to select both accounts from searchable dropdowns. The Gitea dropdown uses the Gitea user directory. The Feishu dropdown uses the configured bot to list members of its groups, deduplicated by their Feishu open IDs. The controller checks that the selected user is still visible to the bot before saving. Each mapping applies across repositories and groups and takes precedence over repository and environment fallbacks for notifications.
+
 A custom group webhook can instead be saved with its signing secret, if signing is enabled. This fallback sends to that one fixed group. Optional direct reviewer messages use `REVIEW_FEISHU_REVIEWERS`, a JSON map from Gitea usernames to the same Feishu application's open IDs. A repository's selected group takes precedence. Bot credentials entered in the dashboard stay in the controller's private state file.
 
-The controller sends an initial Feishu group notification after requesting review for a ready PR, and sends a re-review notification when a fix passes CI. Group notifications mention reviewers whose Feishu accounts are linked. The Activity page shows the delivery status. An ambiguous delivery is left visible for inspection to avoid sending the same group notification twice.
+The controller sends an initial Feishu group notification after requesting review for a ready PR, and sends a re-review notification when a fix passes CI. Group notifications mention reviewers whose Feishu accounts are linked. For direct reviewers, Activity shows **Ready for direct review** after CI succeeds. Submit the actual review in Gitea. The Activity page shows the delivery status. An ambiguous delivery is left visible for inspection to avoid sending the same group notification twice.
 
 ## Connect a Codex session
 
