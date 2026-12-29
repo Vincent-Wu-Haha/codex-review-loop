@@ -119,20 +119,9 @@ func serve(ctx context.Context, args []string) error {
 		db:     db, git: gitea{giteaBase, os.Getenv("REVIEW_GITEA_TOKEN"), giteaClient},
 		webhookURL: hookURL, adminPassword: used[0], hookSecret: used[1],
 		workers: workers, defaultReviewers: defaults, requireCI: os.Getenv("REVIEW_SKIP_CI") != "1",
-		ui: http.FileServer(http.Dir(*webDir)),
+		ui: http.FileServer(http.Dir(*webDir)), reconcileWake: make(chan struct{}, 1),
 	}
-	go func() {
-		ticker := time.NewTicker(15 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ticker.C:
-				c.reconcile(ctx)
-			case <-ctx.Done():
-				return
-			}
-		}
-	}()
+	go c.runReconciler(ctx, 15*time.Second)
 	handler := c.routes()
 	httpServer := newHTTPServer(*listen, handler)
 	servers := []*http.Server{httpServer}

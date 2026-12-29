@@ -43,6 +43,9 @@ type controller struct {
 	ui               http.Handler
 	feishu           *feishuNotifier
 	repositoryWrites sync.Mutex
+	reconcileMu      sync.Mutex
+	reconcilePending map[string]struct{}
+	reconcileWake    chan struct{}
 }
 
 type registerInput struct {
@@ -367,7 +370,8 @@ func (c *controller) webhook(w http.ResponseWriter, r *http.Request) {
 		"pull_request_review_rejected": "REQUEST_CHANGES",
 		"pull_request_rejected":        "REQUEST_CHANGES",
 	}[event]
-	if expected == "" {
+	syncEvent := event == "pull_request_sync" || event == "pull_request"
+	if expected == "" && !syncEvent {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
@@ -386,16 +390,29 @@ func (c *controller) webhook(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid webhook payload", http.StatusBadRequest)
 		return
 	}
-	if payload.Action != "reviewed" || payload.Number < 1 || payload.Sender.ID <= 0 {
+	if payload.Number < 1 || payload.Sender.ID <= 0 {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	name := strings.ToLower(payload.Repository.FullName)
 	key := bindingKey(name, payload.Number)
 	snapshot := c.db.snapshot()
-	repo := snapshot.Repositories[name]
+	repo, enrolled := snapshot.Repositories[name]
 	b, found := snapshot.Bindings[key]
-	if !found || b.Closed || repo.ID != payload.Repository.ID || !loginIn(b.Reviewers, payload.Sender.Login) {
+	if !enrolled || !found || b.Closed || repo.ID != payload.Repository.ID {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if syncEvent {
+		if payload.Action != "synchronized" {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		c.enqueueReconcile(key)
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+	if payload.Action != "reviewed" || !loginIn(b.Reviewers, payload.Sender.Login) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
@@ -585,43 +602,96 @@ func parseBase(value string) (string, error) {
 	return strings.TrimRight(u.String(), "/"), nil
 }
 
+func (c *controller) enqueueReconcile(key string) {
+	c.reconcileMu.Lock()
+	if c.reconcilePending == nil {
+		c.reconcilePending = make(map[string]struct{})
+	}
+	c.reconcilePending[key] = struct{}{}
+	c.reconcileMu.Unlock()
+	select {
+	case c.reconcileWake <- struct{}{}:
+	default:
+	}
+}
+
+func (c *controller) reconcileQueued(ctx context.Context) {
+	c.reconcileMu.Lock()
+	pending := c.reconcilePending
+	c.reconcilePending = nil
+	c.reconcileMu.Unlock()
+	for key := range pending {
+		if ctx.Err() != nil {
+			return
+		}
+		log.Printf("inspect %s after pull_request_sync", key)
+		c.reconcileBinding(ctx, key)
+	}
+}
+
+func (c *controller) runReconciler(ctx context.Context, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-c.reconcileWake:
+			c.reconcileQueued(ctx)
+		case <-ticker.C:
+			c.reconcile(ctx)
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
 func (c *controller) reconcile(ctx context.Context) {
+	for key := range c.db.snapshot().Bindings {
+		if ctx.Err() != nil {
+			return
+		}
+		// Service pending push events between repository API calls in a polling pass.
+		c.reconcileQueued(ctx)
+		c.reconcileBinding(ctx, key)
+	}
+}
+
+func (c *controller) reconcileBinding(ctx context.Context, key string) {
 	snapshot := c.db.snapshot()
-	for key, b := range snapshot.Bindings {
-		if b.Closed {
+	b, ok := snapshot.Bindings[key]
+	if !ok || b.Closed {
+		return
+	}
+	pr, err := c.gitea().pull(ctx, b)
+	if err != nil {
+		log.Printf("inspect %s: %v", key, err)
+		return
+	}
+	repo := snapshot.Repositories[b.Repository]
+	if !validPull(pr, repo, b.Branch) {
+		c.closeBinding(key)
+		return
+	}
+	if pr.Draft {
+		return
+	}
+	if !b.Requested {
+		c.assign(ctx, key, b, pr, repo)
+	} else {
+		c.notifyInitialReview(ctx, key, b, repo, pr.Head.SHA)
+	}
+	for _, j := range snapshot.Jobs {
+		if j.Binding != key {
 			continue
 		}
-		pr, err := c.gitea().pull(ctx, b)
-		if err != nil {
-			log.Printf("inspect %s: %v", key, err)
-			continue
+		j = c.observeReviewHead(j, pr.Head.SHA)
+		if j.Status == "waiting_for_ci" {
+			c.rereview(ctx, b, j)
 		}
-		if !validPull(pr, snapshot.Repositories[b.Repository], b.Branch) {
-			c.closeBinding(key)
-			continue
-		}
-		if pr.Draft {
-			continue
-		}
-		if !b.Requested {
-			c.assign(ctx, key, b, pr, snapshot.Repositories[b.Repository])
-		} else {
-			c.notifyInitialReview(ctx, key, b, snapshot.Repositories[b.Repository], pr.Head.SHA)
-		}
-		for _, j := range snapshot.Jobs {
-			if j.Binding != key {
-				continue
-			}
-			j = c.observeReviewHead(j, pr.Head.SHA)
-			if j.Status == "waiting_for_ci" {
-				c.rereview(ctx, b, j)
-			}
-			if j.Status == "review_requested" && j.FeishuStatus == "pending" {
-				if pr.Head.SHA != j.NewSHA {
-					c.setFeishuStatus(j.ID, "pending", "superseded")
-				} else {
-					c.notifyReviewer(ctx, b, j)
-				}
+		if j.Status == "review_requested" && j.FeishuStatus == "pending" {
+			if pr.Head.SHA != j.NewSHA {
+				c.setFeishuStatus(j.ID, "pending", "superseded")
+			} else {
+				c.notifyReviewer(ctx, b, j)
 			}
 		}
 	}
