@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -55,6 +56,9 @@ type gitea struct {
 	base, token string
 	client      *http.Client
 }
+
+// A conversation comment can suppress a reminder when it opens with an explicit, commit-specific approval.
+var approvalComment = regexp.MustCompile("(?i)^(?:✅[ \t]*)?(?:复审通过|评审通过|审核通过|(?:re-)?review approved)[ \t]*[(（][ \t]*`?([a-f0-9]{7,64})`?[ \t]*[)）](?:[ \t]*[。.!！]|[ \t]*$|\\r?\\n)")
 
 func httpClient() *http.Client {
 	return &http.Client{
@@ -157,6 +161,40 @@ func (g gitea) pullReviews(ctx context.Context, b binding) ([]review, error) {
 			return reviews, nil
 		}
 	}
+}
+
+func (g gitea) hasReviewedHead(ctx context.Context, b binding, reviewer, sha string) (bool, error) {
+	reviews, err := g.pullReviews(ctx, b)
+	if err != nil {
+		return false, err
+	}
+	for _, rev := range reviews {
+		if rev.ID > 0 && !rev.Dismissed && rev.User.ID > 0 && strings.EqualFold(rev.User.Login, reviewer) && rev.CommitID == sha {
+			switch rev.State {
+			case "APPROVED", "COMMENT", "REQUEST_CHANGES":
+				return true, nil
+			}
+		}
+	}
+	var comments []struct {
+		ID   int64
+		Body string
+		User identity
+	}
+	path := fmt.Sprintf("%s/issues/%d/comments", b.Repository, b.Number)
+	if err := g.call(ctx, http.MethodGet, path, nil, &comments); err != nil {
+		return false, err
+	}
+	for _, comment := range comments {
+		if comment.ID <= 0 || comment.User.ID <= 0 || !strings.EqualFold(comment.User.Login, reviewer) {
+			continue
+		}
+		match := approvalComment.FindStringSubmatch(strings.TrimLeft(comment.Body, "\r\n"))
+		if match != nil && strings.HasPrefix(sha, strings.ToLower(match[1])) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (g gitea) requestReview(ctx context.Context, b binding, users []string) error {

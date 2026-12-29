@@ -28,7 +28,7 @@ Set these variables on the controller. Example hostnames are placeholders. Gener
 | `REVIEW_GITEA_URL` | Trusted Gitea base URL, e.g. `https://git.example.org`. Subpaths are supported. |
 | `REVIEW_GITEA_ADDRESS` | Optional IP address for a deployment with a direct route to the same HTTPS Gitea service. The URL supplies the port, TLS server name, certificate identity, and links. Only the controller's Gitea client uses this address. |
 | `REVIEW_WEBHOOK_URL` | Optional override for the Gitea callback URL. For a separate HTTPS ingress, proxy only the webhook using `--webhook-listen 127.0.0.1:8096`. |
-| `REVIEW_GITEA_TOKEN` | Optional bootstrap credential. You can also save it in Connections. It should be restricted to enrolled repos. It needs repository admin access to manage hooks and permission to request reviewers. |
+| `REVIEW_GITEA_TOKEN` | Optional bootstrap credential. You can also save it in Connections. It should be restricted to enrolled repos. It needs repository admin access to manage hooks, permission to request reviewers, and `read:issue` to check PR conversation comments. |
 | `REVIEW_PUBLIC_URL` | HTTPS address of the controller that Gitea and the Codex host can reach. Use the origin root. |
 | `REVIEW_ADMIN_PASSWORD` | Dashboard password. Browser username is `admin`. |
 | `REVIEW_WEBHOOK_SECRET` | Dedicated Gitea webhook secret. The dashboard configures it on the hook. |
@@ -94,6 +94,7 @@ The controller verifies the submitted comment or request for changes against Git
 
 - The controller validates the signed webhook and confirms the reviewer, PR, commit, and review through the Gitea API. Feedback jobs are deduplicated by the Gitea review ID. Each session receives one active job at a time.
 - The signed `pull_request_sync` webhook schedules an immediate Gitea API check for the bound PR. The reviewer session receives the latest head as soon as the change is observed. Gitea re-review requests and Feishu reminders for recorded feedback wait for CI. The 15-second poll checks CI and recovers missed push deliveries. Configure existing Review Loop webhooks to include both `pull_request_review` and `pull_request_sync`.
+- Before requesting re-review or sending its Feishu reminder, the controller checks Gitea for a submitted review on the current head from the intended reviewer. An explicit approval at the start of a PR conversation comment, such as `✅ 复审通过（c3e0c5b）。`, also suppresses the reminder when it names the current commit. A failed lookup leaves the action pending for a later poll.
 - Jobs wait in durable storage while a worker is offline. A dispatched job stays visible until its original session reports a result. Inspect the worker log and resume the bound session if automatic resume fails. Dispatch is intentionally not retried automatically after an ambiguous handoff.
 - The worker queues job IDs and fixed instructions. Review content is fetched separately when the session reads the job. Keep the automation on repositories and reviewer accounts your team trusts, and keep the originating session's repository permissions scoped to the requested work.
 - Only non-default PR branches in the same repository are supported. A moved head supersedes pending feedback for that commit. Normal push semantics prevent overwriting newer remote commits. Repository approvals and merge permissions remain under Gitea.

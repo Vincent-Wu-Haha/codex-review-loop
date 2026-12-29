@@ -56,6 +56,8 @@ func checkHistoricalReviewLifecycle(t *testing.T, scenario string) {
 				{ID: 8, User: identity{1, "author"}, State: "COMMENT", CommitID: base, SubmittedAt: submitted},
 				{ID: 9, User: identity{3, "delegate"}, State: "COMMENT", CommitID: base, SubmittedAt: submitted.Add(-time.Hour)},
 			})
+		case "/issues/42/comments":
+			jsonResponse(w, []any{})
 		case "/commits/" + latest + "/status":
 			state := "pending"
 			if ciPassed.Load() {
