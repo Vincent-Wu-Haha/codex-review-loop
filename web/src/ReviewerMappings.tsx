@@ -1,4 +1,4 @@
-import {useEffect, useState} from 'react';
+import {useEffect, useMemo, useState} from 'react';
 import type {FormEvent} from 'react';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
@@ -6,10 +6,12 @@ import {Dialog, DialogHeader} from '@astryxdesign/core/Dialog';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {List, ListItem} from '@astryxdesign/core/List';
 import {Heading, Text} from '@astryxdesign/core/Text';
-import {TextInput} from '@astryxdesign/core/TextInput';
+import {Typeahead} from '@astryxdesign/core/Typeahead';
+import type {SearchSource} from '@astryxdesign/core/Typeahead';
 
 type Mapping = {Login: string; FeishuEmail: string; MemberID: string; MemberName: string};
 type Editor = {kind: 'add'} | {kind: 'edit' | 'remove'; mapping: Mapping};
+type AccountOption = {id: string; label: string; email?: string};
 
 const endpoint = '/admin/reviewer-mappings';
 
@@ -19,14 +21,42 @@ async function readMappings(signal?: AbortSignal): Promise<Mapping[]> {
   return response.json() as Promise<Mapping[]>;
 }
 
+function accountSource(provider: 'gitea' | 'feishu', setError: (message: string) => void): SearchSource<AccountOption> {
+  let active: AbortController | undefined;
+  async function search(query: string): Promise<AccountOption[]> {
+    active?.abort();
+    const request = new AbortController();
+    active = request;
+    setError('');
+    try {
+      const response = provider === 'gitea'
+        ? await fetch(`${endpoint}/gitea-users?${new URLSearchParams({q: query})}`, {signal: request.signal})
+        : await fetch(`${endpoint}/feishu-users`, {
+          method: 'POST', headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({Query: query}), signal: request.signal,
+        });
+      if (!response.ok) throw new Error((await response.text()).trim());
+      return await response.json() as AccountOption[];
+    } catch (error) {
+      if (!request.signal.aborted) setError(error instanceof Error ? error.message : 'Unable to load users.');
+      return [];
+    }
+  }
+  return {search, bootstrap: () => search(''), cancel: () => active?.abort()};
+}
+
 export function ReviewerMappings({ready}: {ready: boolean}) {
   const [links, setLinks] = useState<Mapping[]>();
   const [notice, setNotice] = useState<{error: boolean; message: string}>();
   const [editor, setEditor] = useState<Editor>();
-  const [login, setLogin] = useState('');
-  const [email, setEmail] = useState('');
+  const [giteaUser, setGiteaUser] = useState<AccountOption | null>(null);
+  const [feishuUser, setFeishuUser] = useState<AccountOption | null>(null);
+  const [giteaError, setGiteaError] = useState('');
+  const [feishuError, setFeishuError] = useState('');
   const [saveError, setSaveError] = useState('');
   const [saving, setSaving] = useState(false);
+  const giteaSource = useMemo(() => accountSource('gitea', setGiteaError), []);
+  const feishuSource = useMemo(() => accountSource('feishu', setFeishuError), []);
 
   useEffect(() => {
     const abort = new AbortController();
@@ -38,8 +68,10 @@ export function ReviewerMappings({ready}: {ready: boolean}) {
 
   function open(next: Editor) {
     const saved = next.kind === 'add' ? undefined : next.mapping;
-    setLogin(saved?.Login ?? '');
-    setEmail(saved?.FeishuEmail ?? '');
+    setGiteaUser(saved ? {id: saved.Login, label: '@' + saved.Login} : null);
+    setFeishuUser(saved?.FeishuEmail ? {id: saved.MemberID, label: saved.FeishuEmail, email: saved.FeishuEmail} : null);
+    setGiteaError('');
+    setFeishuError('');
     setSaveError('');
     setNotice(undefined);
     setEditor(next);
@@ -49,22 +81,22 @@ export function ReviewerMappings({ready}: {ready: boolean}) {
     if (!saving) setEditor(undefined);
   }
 
-  const validInput = Boolean(login.trim() && email.trim());
+  const validInput = Boolean(giteaUser && feishuUser?.email);
 
   async function save(event: FormEvent) {
     event.preventDefault();
-    if (!editor || saving || (editor.kind !== 'remove' && !validInput)) return;
+    if (!editor || !giteaUser || saving || (editor.kind !== 'remove' && !feishuUser?.email)) return;
     setSaving(true);
     setSaveError('');
     const previous = editor.kind === 'add' ? '' : editor.mapping.MemberID;
     const removing = editor.kind === 'remove';
-    const path = `${endpoint}/${encodeURIComponent(login.trim())}`;
+    const path = `${endpoint}/${encodeURIComponent(giteaUser.id)}`;
     try {
       const response = removing
         ? await fetch(`${path}?${new URLSearchParams({member: previous})}`, {method: 'DELETE'})
         : await fetch(path, {
           method: 'PUT', headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({FeishuEmail: email.trim(), PreviousMemberID: previous}),
+          body: JSON.stringify({FeishuEmail: feishuUser?.email, SelectedMemberID: feishuUser?.id, PreviousMemberID: previous}),
         });
       if (!response.ok) throw new Error((await response.text()).trim());
       setLinks(await readMappings());
@@ -109,10 +141,15 @@ export function ReviewerMappings({ready}: {ready: boolean}) {
                   <Text>Remove the central mapping for @{editor.mapping.Login}?</Text>
                 ) : (
                   <>
-                    <TextInput label="Gitea username" value={login} onChange={setLogin}
-                      placeholder="e.g. vincent" autoComplete="off" isReadOnly={saving || editor.kind === 'edit'} isRequired />
-                    <TextInput label="Feishu work email" type="email" value={email} onChange={setEmail}
-                      placeholder="e.g. name@example.com" autoComplete="off" isReadOnly={saving} isRequired />
+                    <Typeahead label="Gitea user" value={giteaUser} onChange={setGiteaUser} searchSource={giteaSource}
+                      placeholder="Search by name or username" hasEntriesOnFocus
+                      status={giteaError ? {type: 'error', message: giteaError} : undefined}
+                      isDisabled={saving || editor.kind === 'edit'} isRequired />
+                    <Typeahead label="Feishu user" value={feishuUser} onChange={setFeishuUser} searchSource={feishuSource}
+                      placeholder="Select a known user or search by work email" hasEntriesOnFocus
+                      emptySearchText="No match. Search by the full Feishu work email."
+                      status={feishuError ? {type: 'error', message: feishuError} : undefined}
+                      isDisabled={saving} isRequired />
                   </>
                 )}
                 <HStack hAlign="end" gap={2}>

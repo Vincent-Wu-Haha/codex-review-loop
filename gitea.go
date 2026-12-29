@@ -144,15 +144,20 @@ func (g gitea) call(ctx context.Context, method, path string, input, output any)
 
 func (g gitea) user(ctx context.Context, login string) (identity, error) {
 	var user identity
-	target := g.base + "/api/v1/users/" + url.PathEscape(login)
+	err := g.readUserDirectory(ctx, "/users/"+url.PathEscape(login), &user)
+	return user, err
+}
+
+func (g gitea) readUserDirectory(ctx context.Context, path string, result any) error {
+	target := g.base + "/api/v1" + path
 	// Gitea can expose public profiles without granting read:user to the repository token.
-	err := request(ctx, g.client, http.MethodGet, target, "", nil, &user)
+	err := request(ctx, g.client, http.MethodGet, target, "", nil, result)
 	var status httpResponseError
 	if g.token != "" && errors.As(err, &status) && (status.status == http.StatusUnauthorized ||
 		status.status == http.StatusForbidden || status.status == http.StatusNotFound) {
-		err = request(ctx, g.client, http.MethodGet, target, "token "+g.token, nil, &user)
+		return request(ctx, g.client, http.MethodGet, target, "token "+g.token, nil, result)
 	}
-	return user, err
+	return err
 }
 
 func pullPath(repo string, number int) string {

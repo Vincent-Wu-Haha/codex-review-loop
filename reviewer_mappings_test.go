@@ -13,6 +13,11 @@ func TestReviewerMappingsVerifyIdentitiesAndOverrideLegacyLinks(t *testing.T) {
 	const repo = "example/project"
 	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
+		case "/api/v1/users/search":
+			if r.URL.Query().Get("q") != "vin" || r.Header.Get("Authorization") != "" {
+				t.Error("expected a public Gitea directory search")
+			}
+			jsonResponse(w, map[string]any{"data": []reviewerAccount{{Login: "Vincent", Name: "Vincent Example"}}})
 		case "/api/v1/users/vincent", "/api/v1/users/Vincent":
 			jsonResponse(w, identity{ID: 1, Login: "Vincent"})
 		case "/api/v1/users/Other":
@@ -67,10 +72,21 @@ func TestReviewerMappingsVerifyIdentitiesAndOverrideLegacyLinks(t *testing.T) {
 		return w
 	}
 	const input = `{"FeishuEmail":"first@example.invalid"}`
+	send("GET", path+"/gitea-users?q=vin", "", false, http.StatusUnauthorized)
+	if w := send("GET", path+"/gitea-users?q=vin", "", true, http.StatusOK); !strings.Contains(w.Body.String(), `"id":"Vincent"`) {
+		t.Fatalf("Gitea dropdown should contain the verified user: %s", w.Body)
+	}
+	if w := send("POST", path+"/feishu-users", `{"Query":"first@example.invalid"}`, true, http.StatusOK); !strings.Contains(w.Body.String(), `"id":"ou_first"`) {
+		t.Fatalf("Feishu dropdown should contain the verified user: %s", w.Body)
+	}
+	if w := send("POST", path+"/feishu-users", `{"Query":"missing@example.invalid"}`, true, http.StatusOK); strings.TrimSpace(w.Body.String()) != "[]" {
+		t.Fatalf("unknown Feishu accounts must stay out of the dropdown: %s", w.Body)
+	}
 	send("PUT", path+"/vincent", input, false, http.StatusUnauthorized)
 	send("PUT", path+"/unknown", input, true, http.StatusBadGateway)
 	send("PUT", path+"/vincent", strings.ReplaceAll(input, "first@", "missing@"), true, http.StatusNotFound)
 	send("PUT", path+"/vincent", `{"FeishuEmail":"invalid"}`, true, http.StatusBadRequest)
+	send("PUT", path+"/vincent", `{"FeishuEmail":"first@example.invalid","SelectedMemberID":"ou_second"}`, true, http.StatusConflict)
 	send("PUT", path+"/vincent", input, true, http.StatusOK)
 	send("PUT", path+"/Other", input, true, http.StatusConflict)
 	listed := send("GET", path, "", true, http.StatusOK)
@@ -82,6 +98,9 @@ func TestReviewerMappingsVerifyIdentitiesAndOverrideLegacyLinks(t *testing.T) {
 	n := c.notifier()
 	if n.reviewerOpenID("VINCENT", legacy) != "ou_first" || n.reviewerOpenID("other", legacy) != "" || !n.canNotify("Vincent", "") {
 		t.Fatal("central link should override legacy routing and reserve the linked Feishu identity")
+	}
+	if w := send("POST", path+"/feishu-users", `{"Query":""}`, true, http.StatusOK); !strings.Contains(w.Body.String(), `"id":"ou_first"`) {
+		t.Fatalf("previously mapped users should be selectable without a work email search: %s", w.Body)
 	}
 	const edit = `{"FeishuEmail":"second@example.invalid","PreviousMemberID":"ou_first"}`
 	send("PUT", path+"/Vincent", edit, true, http.StatusOK)

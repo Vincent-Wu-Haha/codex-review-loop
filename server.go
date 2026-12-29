@@ -76,6 +76,8 @@ func (c *controller) routes() http.Handler {
 	mux.Handle("GET /admin/feishu/groups", c.admin(http.HandlerFunc(c.feishuGroups)))
 	mux.Handle("GET /admin/reviewer-options", c.admin(http.HandlerFunc(c.reviewerOptions)))
 	mux.Handle("GET /admin/reviewer-mappings", c.admin(http.HandlerFunc(c.listReviewerMappings)))
+	mux.Handle("GET /admin/reviewer-mappings/gitea-users", c.admin(http.HandlerFunc(c.searchMappingGiteaUsers)))
+	mux.Handle("POST /admin/reviewer-mappings/feishu-users", c.admin(http.HandlerFunc(c.searchMappingFeishuUsers)))
 	mux.Handle("PUT /admin/reviewer-mappings/{login}", c.admin(http.HandlerFunc(c.saveReviewerMapping)))
 	mux.Handle("DELETE /admin/reviewer-mappings/{login}", c.admin(http.HandlerFunc(c.deleteReviewerMapping)))
 	mux.Handle("POST /admin/settings", c.admin(http.HandlerFunc(c.saveSettings)))
