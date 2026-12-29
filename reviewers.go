@@ -101,23 +101,15 @@ func (c *controller) reviewerOptions(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "unable to load Feishu group members; check the bot's group access and permissions", http.StatusBadGateway)
 			return
 		}
-		eligible := map[string]string{}
-		for _, a := range accounts {
-			eligible[strings.ToLower(a.Login)] = a.Login
-		}
 		repoConfig := c.db.snapshot().Repositories[repo]
+		memberIDs := map[string]bool{}
 		for _, m := range members {
-			login := repoConfig.ReviewerLinks[m.ID]
-			if login == "" {
-				for account, id := range notifier.recipients {
-					if id == m.ID {
-						login = account
-						break
-					}
-				}
-			}
-			if account := eligible[strings.ToLower(login)]; account != "" {
-				links[m.ID] = account
+			memberIDs[m.ID] = true
+		}
+		for _, account := range accounts {
+			id := notifier.reviewerOpenID(account.Login, repoConfig)
+			if memberIDs[id] && (links[id] == "" || notifier.centralRecipients[strings.ToLower(account.Login)] == id) {
+				links[id] = account.Login
 			}
 		}
 	}

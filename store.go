@@ -59,10 +59,11 @@ type settings struct {
 }
 
 type state struct {
-	Settings     settings
-	Repositories map[string]repository
-	Bindings     map[string]binding
-	Jobs         map[string]job
+	Settings         settings
+	Repositories     map[string]repository
+	Bindings         map[string]binding
+	Jobs             map[string]job
+	ReviewerMappings map[string]reviewerMapping
 }
 
 type store struct {

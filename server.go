@@ -75,6 +75,9 @@ func (c *controller) routes() http.Handler {
 	mux.Handle("GET /admin/state", c.admin(http.HandlerFunc(c.view)))
 	mux.Handle("GET /admin/feishu/groups", c.admin(http.HandlerFunc(c.feishuGroups)))
 	mux.Handle("GET /admin/reviewer-options", c.admin(http.HandlerFunc(c.reviewerOptions)))
+	mux.Handle("GET /admin/reviewer-mappings", c.admin(http.HandlerFunc(c.listReviewerMappings)))
+	mux.Handle("PUT /admin/reviewer-mappings/{login}", c.admin(http.HandlerFunc(c.saveReviewerMapping)))
+	mux.Handle("DELETE /admin/reviewer-mappings/{login}", c.admin(http.HandlerFunc(c.deleteReviewerMapping)))
 	mux.Handle("POST /admin/settings", c.admin(http.HandlerFunc(c.saveSettings)))
 	mux.Handle("POST /admin/repositories", c.admin(http.HandlerFunc(c.addRepo)))
 	mux.Handle("POST /admin/track-review", c.admin(http.HandlerFunc(c.trackReview)))
@@ -967,8 +970,9 @@ func (c *controller) gitea() gitea {
 }
 
 func (c *controller) notifier() *feishuNotifier {
-	config := c.db.snapshot().Settings
-	if config.FeishuAppID == "" && config.FeishuWebhookURL == "" {
+	snapshot := c.db.snapshot()
+	config := snapshot.Settings
+	if config.FeishuAppID == "" && config.FeishuWebhookURL == "" && len(snapshot.ReviewerMappings) == 0 {
 		return c.feishu
 	}
 	n := &feishuNotifier{client: httpClient(), apiBase: "https://open.feishu.cn/open-apis"}
@@ -980,6 +984,14 @@ func (c *controller) notifier() *feishuNotifier {
 	}
 	if config.FeishuWebhookURL != "" {
 		n.hookURL, n.hookSecret = config.FeishuWebhookURL, config.FeishuSignSecret
+	}
+	n.centralRecipients = make(map[string]string, len(snapshot.ReviewerMappings))
+	n.centralOwners = make(map[string]string, len(snapshot.ReviewerMappings))
+	for login, link := range snapshot.ReviewerMappings {
+		if n.appID != "" && link.AppID == n.appID {
+			n.centralRecipients[login] = link.MemberID
+			n.centralOwners[link.MemberID] = login
+		}
 	}
 	return n
 }
