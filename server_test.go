@@ -119,6 +119,7 @@ func TestReviewLifecycle(t *testing.T) {
 	feedback := review{ID: 5, User: identity{2, "reviewer"}, State: "REQUEST_CHANGES", CommitID: baseSHA, Body: "Please cover the edge case."}
 	approval := review{ID: 6, User: identity{2, "reviewer"}, State: "APPROVED", CommitID: newSHA, Body: "Looks good."}
 	head, ci, draft := baseSHA, "pending", true
+	var reviews []review
 	reviewRequests := 0
 	hooks := 0
 	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -146,7 +147,7 @@ func TestReviewLifecycle(t *testing.T) {
 			reviewRequests++
 			w.WriteHeader(http.StatusCreated)
 		case "/pulls/42/reviews":
-			jsonResponse(w, []review{feedback, approval})
+			jsonResponse(w, reviews)
 		case "/pulls/42/reviews/5":
 			jsonResponse(w, feedback)
 		case "/pulls/42/reviews/5/comments":
@@ -216,6 +217,7 @@ func TestReviewLifecycle(t *testing.T) {
 
 	payload := `{"action":"reviewed","number":42,"repository":{"id":7,"full_name":"example/project"},
 		"sender":{"id":2,"login":"reviewer"},"review":{"content":"Please cover the edge case."}}`
+	reviews = append(reviews, feedback)
 	send("POST", "/webhooks/gitea", payload, "", 401)
 	send("POST", "/webhooks/gitea", strings.ReplaceAll(payload, `"login":"reviewer"`, `"login":"outsider"`), "webhook", 204)
 	send("POST", "/webhooks/gitea", strings.ReplaceAll(payload, `"id":2,"login":"reviewer"`, `"id":1,"login":"author"`), "webhook", 204)
@@ -254,6 +256,7 @@ func TestReviewLifecycle(t *testing.T) {
 		t.Fatal("expected one re-review request after passing CI")
 	}
 	send("POST", "/webhooks/gitea", payload, "webhook", 204)
+	reviews = append(reviews, approval)
 	send("POST", "/webhooks/gitea", strings.ReplaceAll(payload, feedback.Body, approval.Body), "approval", 202)
 	w = send("POST", "/worker/claim", "", "worker", 200)
 	if err := json.Unmarshal(w.Body.Bytes(), &task); err != nil || task.Job.ReviewID != approval.ID ||
@@ -273,6 +276,10 @@ func TestReviewerSessionTracksLatestHead(t *testing.T) {
 	var head atomic.Value
 	head.Store(base)
 	git := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/repos/"+name+"/pulls/42/reviews" {
+			jsonResponse(w, []review{})
+			return
+		}
 		if r.URL.Path != "/api/v1/repos/"+name+"/pulls/42" {
 			t.Errorf("unexpected Gitea request %s %s", r.Method, r.URL.Path)
 			http.NotFound(w, r)

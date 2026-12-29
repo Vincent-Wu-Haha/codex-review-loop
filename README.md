@@ -42,7 +42,9 @@ Set these variables on the controller. Example hostnames are placeholders. Gener
 codex-review-loop serve --listen 127.0.0.1:8090 --state state.json --web web/dist
 ```
 
-Expose the controller through an HTTPS reverse proxy that preserves the request host, or add `--tls-listen ADDRESS --tls-cert PATH --tls-key PATH` to serve HTTPS directly alongside the HTTP webhook listener. Use one controller instance and a private data directory for the state file. Gitea must allow delivery to the controller's address. Open the dashboard, enter `owner/repository` or its Gitea URL, and click **Enable repository**. Explicit reviewer usernames take precedence. Otherwise the loop uses reviewers Gitea already assigned, including applicable CODEOWNERS, then the configured default.
+Expose the controller through an HTTPS reverse proxy that preserves the request host, or add `--tls-listen ADDRESS --tls-cert PATH --tls-key PATH` to serve HTTPS directly alongside the HTTP webhook listener. Use one controller instance and a private data directory for the state file. Gitea must allow delivery to the controller's address. Open the dashboard, enter `owner/repository` or its Gitea URL, and click **Enable repository**.
+
+If the ready PR already has a submitted review, the loop tracks the latest valid review and requests re-review from its author after a new head passes CI. For a PR without a submitted review, explicitly configured reviewer usernames take precedence, followed by reviewers Gitea already assigned, including applicable CODEOWNERS, then the configured default.
 
 ## Configure Feishu delivery
 

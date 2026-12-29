@@ -34,12 +34,13 @@ type pullRequest struct {
 }
 
 type review struct {
-	ID        int64
-	Body      string
-	State     string
-	CommitID  string `json:"commit_id"`
-	Dismissed bool
-	User      identity
+	ID          int64
+	Body        string
+	State       string
+	CommitID    string    `json:"commit_id"`
+	SubmittedAt time.Time `json:"submitted_at"`
+	Dismissed   bool
+	User        identity
 }
 
 type comment struct {
@@ -140,6 +141,22 @@ func (g gitea) pull(ctx context.Context, b binding) (pullRequest, error) {
 	var pr pullRequest
 	err := g.call(ctx, "GET", pullPath(b.Repository, b.Number), nil, &pr)
 	return pr, err
+}
+
+func (g gitea) pullReviews(ctx context.Context, b binding) ([]review, error) {
+	const pageSize = 50
+	var reviews []review
+	for page := 1; ; page++ {
+		var batch []review
+		path := fmt.Sprintf("%s/reviews?limit=%d&page=%d", pullPath(b.Repository, b.Number), pageSize, page)
+		if err := g.call(ctx, http.MethodGet, path, nil, &batch); err != nil {
+			return nil, err
+		}
+		reviews = append(reviews, batch...)
+		if len(batch) < pageSize {
+			return reviews, nil
+		}
+	}
 }
 
 func (g gitea) requestReview(ctx context.Context, b binding, users []string) error {
