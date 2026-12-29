@@ -74,6 +74,7 @@ const labels: Record<string, string> = {
   awaiting_update: 'Waiting for author update',
   waiting_for_ci: 'Waiting for CI',
   needs_attention: 'Needs attention',
+  ready_for_review: 'Ready for direct review',
   review_requested: 'Review requested',
   stale: 'Superseded',
 };
