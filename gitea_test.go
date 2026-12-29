@@ -9,6 +9,34 @@ import (
 	"testing"
 )
 
+func TestGiteaUserUsesPublicProfileBeforeToken(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/users/public":
+			if r.Header.Get("Authorization") != "" {
+				t.Error("public user lookup should not require a token")
+			}
+			jsonResponse(w, identity{ID: 1, Login: "public"})
+		case "/api/v1/users/private":
+			if r.Header.Get("Authorization") != "token fixture" {
+				http.NotFound(w, r)
+				return
+			}
+			jsonResponse(w, identity{ID: 2, Login: "private"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	g := gitea{server.URL, "fixture", server.Client()}
+	for _, login := range []string{"public", "private"} {
+		user, err := g.user(t.Context(), login)
+		if err != nil || user.Login != login || user.ID == 0 {
+			t.Fatalf("lookup %s failed: %v (%+v)", login, err, user)
+		}
+	}
+}
+
 func TestGiteaAddressPreservesTLSIdentity(t *testing.T) {
 	fake := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.TLS.ServerName != "example.com" || r.URL.Path != "/git/api/v1/version" || r.Header.Get("Authorization") != "token fixture" {
