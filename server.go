@@ -27,7 +27,7 @@ var (
 	userName     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`)
 	threadID     = regexp.MustCompile(`^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$`)
 	commitID     = regexp.MustCompile(`^[a-f0-9]{40}([a-f0-9]{24})?$`)
-	jobIDPattern = regexp.MustCompile(`^[0-9]+-[0-9]+-([0-9]+|r[A-Z2-7]+)$`)
+	jobIDPattern = regexp.MustCompile(`^[0-9]+-[0-9]+-(c?[0-9]+|r[A-Z2-7]+)$`)
 	errEmpty     = errors.New("no dispatchable job")
 )
 
@@ -63,10 +63,11 @@ type dispatch struct {
 }
 
 type feedback struct {
-	Job      job
-	Binding  binding
-	Review   *review `json:",omitempty"`
-	Comments []comment
+	Job               job
+	Binding           binding
+	Review            *review `json:",omitempty"`
+	Comments          []comment
+	DiscussionComment *discussionComment `json:",omitempty"`
 }
 
 func (c *controller) routes() http.Handler {
@@ -392,7 +393,8 @@ func (c *controller) webhook(w http.ResponseWriter, r *http.Request) {
 		"pull_request_approved":        "APPROVED",
 	}[event]
 	syncEvent := event == "pull_request_sync" || event == "pull_request"
-	if expected == "" && !syncEvent {
+	commentEvent := event == "pull_request_comment" || event == "issue_comment"
+	if expected == "" && !syncEvent && !commentEvent {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
@@ -406,10 +408,32 @@ func (c *controller) webhook(w http.ResponseWriter, r *http.Request) {
 		}
 		Sender identity
 		Review struct{ Content string }
+		IsPull bool `json:"is_pull"`
+		Issue  struct{ Number int }
+		Pull   struct {
+			Number int
+			Head   struct{ SHA string }
+		} `json:"pull_request"`
+		Comment struct {
+			ID   int64
+			Body string
+		}
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
 		http.Error(w, "invalid webhook payload", http.StatusBadRequest)
 		return
+	}
+	newComment := commentEvent && payload.Action == "created" && payload.IsPull
+	if newComment {
+		payload.Number = payload.Pull.Number
+		if payload.Number == 0 {
+			payload.Number = payload.Issue.Number
+		}
+		if payload.Issue.Number != 0 && payload.Issue.Number != payload.Number {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		payload.CommitID = payload.Pull.Head.SHA
 	}
 	if payload.Number < 1 || payload.Sender.ID <= 0 {
 		w.WriteHeader(http.StatusNoContent)
@@ -439,7 +463,8 @@ func (c *controller) webhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	b, found := snapshot.Bindings[key]
-	if !found || b.Closed || payload.Action != "reviewed" || !userName.MatchString(payload.Sender.Login) ||
+	formalReview := expected != "" && payload.Action == "reviewed"
+	if !found || b.Closed || (!formalReview && !newComment) || !userName.MatchString(payload.Sender.Login) ||
 		(b.ReviewerOverride != "" && !strings.EqualFold(b.ReviewerOverride, payload.Sender.Login)) {
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -453,6 +478,10 @@ func (c *controller) webhook(w http.ResponseWriter, r *http.Request) {
 		strings.EqualFold(pr.User.Login, payload.Sender.Login) ||
 		(payload.CommitID != "" && payload.CommitID != pr.Head.SHA) {
 		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if newComment {
+		c.queueDiscussionComment(w, r, key, b, repo, pr, payload.Sender, payload.Comment.ID, payload.Comment.Body)
 		return
 	}
 	reviews, err := c.gitea().pullReviews(r.Context(), b)
@@ -578,6 +607,10 @@ func (c *controller) details(w http.ResponseWriter, r *http.Request) {
 		jsonResponse(w, out)
 		return
 	}
+	if j.CommentID != 0 {
+		c.discussionDetails(w, r, out, repo, pr)
+		return
+	}
 	path := fmt.Sprintf("%s/reviews/%d", pullPath(b.Repository, b.Number), j.ReviewID)
 	out.Review = new(review)
 	if err := c.gitea().call(r.Context(), "GET", path, nil, out.Review); err != nil {
@@ -636,7 +669,7 @@ func (c *controller) result(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "review must match the current pull request head", http.StatusConflict)
 			return
 		}
-	case "needs_attention", "stale":
+	case "no_changes", "needs_attention", "stale":
 		input.SHA = ""
 	default:
 		http.Error(w, "invalid result", http.StatusBadRequest)
@@ -815,6 +848,24 @@ func (c *controller) queueReReview(key string, b binding, repoID int64, head str
 
 // A push from the author or a maintainer can supersede feedback before a worker reports a result.
 func (c *controller) observeReviewHead(j job, head string) job {
+	if j.CommentID != 0 {
+		if (j.Status == "queued" && head != j.BaseSHA) || (j.Status == "waiting_for_ci" && head != j.NewSHA) {
+			if err := c.db.update(func(s *state) error {
+				if s.Jobs[j.ID] != j {
+					return errEmpty
+				}
+				j.Status = "stale"
+				s.Jobs[j.ID] = j
+				return nil
+			}); err != nil {
+				if !errors.Is(err, errEmpty) {
+					log.Printf("mark PR comment task %s stale: %v", j.ID, err)
+				}
+				return job{}
+			}
+		}
+		return j
+	}
 	switch j.Status {
 	case "queued", "dispatched", "awaiting_update", "needs_attention", "stale":
 		if head == j.BaseSHA || j.NewSHA != "" {
@@ -840,7 +891,7 @@ func (c *controller) observeReviewHead(j job, head string) job {
 			updated.Status = "stale"
 		}
 		for _, other := range s.Jobs {
-			if other.ID == j.ID || other.Binding != j.Binding || !strings.EqualFold(other.Reviewer, j.Reviewer) {
+			if other.ID == j.ID || other.CommentID != 0 || other.Binding != j.Binding || !strings.EqualFold(other.Reviewer, j.Reviewer) {
 				continue
 			}
 			if other.BaseSHA == head || (other.NewSHA == head &&
@@ -994,7 +1045,7 @@ func (c *controller) rereview(ctx context.Context, b binding, j job) {
 		return
 	}
 	for _, other := range snapshot.Jobs {
-		if other.ID != j.ID && other.Binding == j.Binding && other.BaseSHA == j.NewSHA && strings.EqualFold(other.Reviewer, j.Reviewer) {
+		if other.ID != j.ID && other.CommentID == 0 && other.Binding == j.Binding && other.BaseSHA == j.NewSHA && strings.EqualFold(other.Reviewer, j.Reviewer) {
 			c.finishJob(j.ID, "stale")
 			return
 		}

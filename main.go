@@ -243,7 +243,7 @@ func clientCommand(ctx context.Context, args []string) error {
 		return enc.Encode(data)
 	case "finish":
 		id := flags.String("job", "", "review job ID")
-		status := flags.String("status", "updated", "updated, reviewed, stale or needs_attention")
+		status := flags.String("status", "updated", "updated, reviewed, no_changes, stale or needs_attention")
 		sha := flags.String("sha", "", "new pull request head after a successful push")
 		if err := flags.Parse(args[1:]); err != nil {
 			return err

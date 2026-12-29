@@ -40,7 +40,7 @@ func TestRepositoryCreateAndUpdate(t *testing.T) {
 			if err := json.NewDecoder(r.Body).Decode(&received); err != nil {
 				t.Error(err)
 			}
-			expected := []string{"pull_request_review", "pull_request_sync"}
+			expected := []string{"pull_request_review", "pull_request_sync", "pull_request_comment"}
 			filter := ""
 			if r.Method == "PATCH" {
 				expected = append(expected, "release")

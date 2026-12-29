@@ -40,15 +40,17 @@ type binding struct {
 }
 
 type job struct {
-	ID           string
-	Binding      string
-	ReviewID     int64
-	Reviewer     string
-	BaseSHA      string
-	Status       string
-	CreatedAt    time.Time
-	NewSHA       string
-	FeishuStatus string
+	ID              string
+	Binding         string
+	ReviewID        int64
+	CommentID       int64  `json:",omitempty"`
+	CommentBodyHash string `json:",omitempty"`
+	Reviewer        string
+	BaseSHA         string
+	Status          string
+	CreatedAt       time.Time
+	NewSHA          string
+	FeishuStatus    string
 }
 
 type settings struct {
