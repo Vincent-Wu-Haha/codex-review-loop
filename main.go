@@ -98,6 +98,10 @@ func serve(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	directReviewers, err := reviewersFrom(os.Getenv("REVIEW_DIRECT_REVIEWERS"))
+	if err != nil {
+		return fmt.Errorf("REVIEW_DIRECT_REVIEWERS: %w", err)
+	}
 	db, err := openStore(*stateFile)
 	if err != nil {
 		return fmt.Errorf("open state: %w", err)
@@ -118,7 +122,7 @@ func serve(ctx context.Context, args []string) error {
 		feishu: feishu,
 		db:     db, git: gitea{giteaBase, os.Getenv("REVIEW_GITEA_TOKEN"), giteaClient},
 		webhookURL: hookURL, adminPassword: used[0], hookSecret: used[1],
-		workers: workers, defaultReviewers: defaults, requireCI: os.Getenv("REVIEW_SKIP_CI") != "1",
+		workers: workers, defaultReviewers: defaults, directReviewers: directReviewers, requireCI: os.Getenv("REVIEW_SKIP_CI") != "1",
 		ui: http.FileServer(http.Dir(*webDir)), reconcileWake: make(chan struct{}, 1),
 	}
 	go c.runReconciler(ctx, 15*time.Second)

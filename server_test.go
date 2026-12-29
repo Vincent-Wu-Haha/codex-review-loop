@@ -108,6 +108,14 @@ func TestRepositoryCreateAndUpdate(t *testing.T) {
 }
 
 func TestReviewLifecycle(t *testing.T) {
+	t.Run("delegated reviewer", func(t *testing.T) { checkReviewLifecycle(t, nil, 1, "review_requested") })
+	t.Run("direct reviewer", func(t *testing.T) {
+		checkReviewLifecycle(t, []string{"REVIEWER"}, 0, "ready_for_review")
+	})
+}
+
+func checkReviewLifecycle(t *testing.T, directReviewers []string, requestsPerRound int, afterCI string) {
+	t.Helper()
 	const (
 		thread = "01234567-0123-4123-8123-0123456789ab"
 		hook   = "integration-test-hook-secret"
@@ -142,6 +150,9 @@ func TestReviewLifecycle(t *testing.T) {
 		case "/pulls/42/requested_reviewers":
 			reviewRequests++
 			w.WriteHeader(http.StatusCreated)
+		case "/feishu":
+			t.Error("a direct reviewer must not receive a reminder")
+			w.WriteHeader(http.StatusOK)
 		case "/pulls/42/reviews":
 			jsonResponse(w, []review{{ID: 5, User: identity{2, "reviewer"}, State: "REQUEST_CHANGES", CommitID: baseSHA, Body: "Please cover the edge case."}})
 		case "/pulls/42/reviews/5":
@@ -165,8 +176,11 @@ func TestReviewLifecycle(t *testing.T) {
 	c := &controller{
 		db: db, git: gitea{fake.URL, "gitea-test-token", httpClient()}, hookSecret: hook,
 		webhookURL: "https://relay.example.org/webhooks/gitea", adminPassword: "local-test-admin",
-		workers: map[string]string{"workstation": token}, requireCI: true,
+		workers: map[string]string{"workstation": token}, requireCI: true, directReviewers: directReviewers,
 		ui: http.NotFoundHandler(),
+	}
+	if len(directReviewers) > 0 {
+		c.feishu = &feishuNotifier{client: fake.Client(), hookURL: fake.URL + "/feishu"}
 	}
 	handler := c.routes()
 
@@ -204,8 +218,8 @@ func TestReviewLifecycle(t *testing.T) {
 	}
 	draft = false
 	c.reconcile(context.Background())
-	if reviewRequests != 1 {
-		t.Fatal("a ready PR should be assigned one reviewer")
+	if reviewRequests != requestsPerRound {
+		t.Fatalf("unexpected number of initial assignments: %d", reviewRequests)
 	}
 
 	payload := `{"action":"reviewed","number":42,"repository":{"id":7,"full_name":"example/project"},
@@ -236,15 +250,16 @@ func TestReviewLifecycle(t *testing.T) {
 	send("POST", endpoint, `{"Status":"updated","SHA":"`+newSHA+`"}`, "worker", 204)
 	send("POST", endpoint, `{"Status":"updated","SHA":"`+newSHA+`"}`, "worker", 204)
 	c.reconcile(context.Background())
-	if reviewRequests != 1 {
+	if reviewRequests != requestsPerRound || c.db.snapshot().Jobs[task.Job.ID].Status != "waiting_for_ci" {
 		t.Fatal("re-review was requested before CI passed")
 	}
 	ci = "success"
 	c.reconcile(context.Background())
 	c.reconcile(context.Background())
-	if reviewRequests != 2 || c.db.snapshot().Jobs[task.Job.ID].Status != "review_requested" {
-		t.Fatal("expected one re-review request after passing CI")
+	if got := c.db.snapshot().Jobs[task.Job.ID]; reviewRequests != 2*requestsPerRound || got.Status != afterCI {
+		t.Fatalf("after CI passed: %d assignments, job %+v, expected %s", reviewRequests, got, afterCI)
 	}
+	send("POST", endpoint, `{"Status":"updated","SHA":"`+newSHA+`"}`, "worker", 204)
 }
 
 func TestAuthorPushWaitsForLatestHeadCI(t *testing.T) {
