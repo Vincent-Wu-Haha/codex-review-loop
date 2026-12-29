@@ -9,21 +9,26 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestTrackHistoricalReviewKeepsOriginalReviewer(t *testing.T) {
-	t.Run("requests re-review after CI", func(t *testing.T) { checkHistoricalReviewLifecycle(t, false) })
-	t.Run("fresh feedback supersedes historical review", func(t *testing.T) { checkHistoricalReviewLifecycle(t, true) })
+	for _, scenario := range []string{"manual tracking", "fresh feedback", "review before binding"} {
+		t.Run(scenario, func(t *testing.T) { checkHistoricalReviewLifecycle(t, scenario) })
+	}
 }
 
-func checkHistoricalReviewLifecycle(t *testing.T, newerFeedback bool) {
+func checkHistoricalReviewLifecycle(t *testing.T, scenario string) {
 	t.Helper()
+	automatic := scenario == "review before binding"
 	const name = "example/project"
 	const key = name + "#42"
 	const id = "7-42-5"
 	base := strings.Repeat("a", 40)
 	latest := strings.Repeat("b", 40)
-	var updated, ciPassed atomic.Bool
+	submitted := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	historical := review{ID: 5, User: identity{2, "original-reviewer"}, State: "COMMENT", CommitID: base, SubmittedAt: submitted}
+	var updated, ciPassed, reviewsUnavailable atomic.Bool
 	var requests atomic.Int32
 	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch strings.TrimPrefix(r.URL.Path, "/api/v1/repos/"+name) {
@@ -38,7 +43,19 @@ func checkHistoricalReviewLifecycle(t *testing.T, newerFeedback bool) {
 				"head":                map[string]any{"ref": "feature", "sha": head, "repo": map[string]int{"id": 7}},
 			})
 		case "/pulls/42/reviews/5":
-			jsonResponse(w, review{ID: 5, User: identity{2, "original-reviewer"}, State: "COMMENT", CommitID: base})
+			jsonResponse(w, historical)
+		case "/pulls/42/reviews":
+			if reviewsUnavailable.Load() {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			jsonResponse(w, []review{
+				historical,
+				{ID: 6, User: identity{3, "delegate"}, State: "REQUEST_REVIEW", CommitID: base},
+				{ID: 7, User: identity{3, "delegate"}, State: "COMMENT", CommitID: base, Dismissed: true, SubmittedAt: submitted},
+				{ID: 8, User: identity{1, "author"}, State: "COMMENT", CommitID: base, SubmittedAt: submitted},
+				{ID: 9, User: identity{3, "delegate"}, State: "COMMENT", CommitID: base, SubmittedAt: submitted.Add(-time.Hour)},
+			})
 		case "/commits/" + latest + "/status":
 			state := "pending"
 			if ciPassed.Load() {
@@ -64,7 +81,9 @@ func checkHistoricalReviewLifecycle(t *testing.T, newerFeedback bool) {
 	}
 	if err := db.update(func(s *state) error {
 		s.Repositories[name] = repository{ID: 7, Name: name, DefaultBranch: "main", Reviewers: []string{"delegate"}}
-		s.Bindings[key] = binding{Repository: name, Number: 42, Branch: "feature", Host: "workstation", Reviewers: []string{"delegate"}, Requested: true}
+		if !automatic {
+			s.Bindings[key] = binding{Repository: name, Number: 42, Branch: "feature", Host: "workstation", Reviewers: []string{"delegate"}, Requested: true}
+		}
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -90,13 +109,27 @@ func checkHistoricalReviewLifecycle(t *testing.T, newerFeedback bool) {
 	}
 	const path = "/admin/track-review"
 	const body = `{"Repository":"example/project","Number":42,"ReviewID":5,"Reviewer":"original-reviewer"}`
-	send(path, body, "worker", http.StatusUnauthorized)
-	send(path, strings.ReplaceAll(body, "original-reviewer", "delegate"), "admin", http.StatusConflict)
-	send(path, body, "admin", http.StatusOK)
-	send(path, body, "admin", http.StatusOK)
+	if automatic {
+		send("/worker/bind", `{"Repository":"example/project","Number":42,"Thread":"01234567-0123-4123-8123-0123456789ab"}`, "worker", http.StatusNoContent)
+		reviewsUnavailable.Store(true)
+		c.reconcile(t.Context())
+		if requests.Load() != 0 || db.snapshot().Bindings[key].Requested {
+			t.Fatal("review history must be checked before assigning a reviewer")
+		}
+		reviewsUnavailable.Store(false)
+		c.reconcile(t.Context())
+	} else {
+		send(path, body, "worker", http.StatusUnauthorized)
+		send(path, strings.ReplaceAll(body, "original-reviewer", "delegate"), "admin", http.StatusConflict)
+		send(path, body, "admin", http.StatusOK)
+		send(path, body, "admin", http.StatusOK)
+		if b := db.snapshot().Bindings[key]; b.ReviewerOverride != "original-reviewer" || !slices.Equal(b.Reviewers, []string{"original-reviewer"}) {
+			t.Fatal("manual tracking did not pin the original reviewer")
+		}
+	}
 	send("/worker/claim", "", "worker", http.StatusNoContent)
-	if s := db.snapshot(); len(s.Jobs) != 1 || s.Jobs[id].Status != "awaiting_update" ||
-		!slices.Equal(s.Bindings[key].Reviewers, []string{"original-reviewer"}) || !slices.Equal(s.Repositories[name].Reviewers, []string{"delegate"}) {
+	if s := db.snapshot(); len(s.Jobs) != 1 || s.Jobs[id].Status != "awaiting_update" || s.Jobs[id].Reviewer != "original-reviewer" ||
+		!s.Bindings[key].Requested || !slices.Equal(s.Repositories[name].Reviewers, []string{"delegate"}) || requests.Load() != 0 {
 		t.Fatal("the historical review did not establish one per-PR review task")
 	}
 	updated.Store(true)
@@ -105,7 +138,7 @@ func checkHistoricalReviewLifecycle(t *testing.T, newerFeedback bool) {
 		t.Fatalf("updated head should wait for CI: %+v", j)
 	}
 	wantStatus, wantRequests := "review_requested", int32(1)
-	if newerFeedback {
+	if scenario == "fresh feedback" {
 		const newerID = "7-42-6"
 		if err := db.update(func(s *state) error {
 			s.Jobs[newerID] = job{ID: newerID, Binding: key, ReviewID: 6, Reviewer: "original-reviewer", BaseSHA: latest, Status: "queued"}

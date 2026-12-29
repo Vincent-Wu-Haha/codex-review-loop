@@ -455,23 +455,17 @@ func (c *controller) webhook(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
+	reviews, err := c.gitea().pullReviews(r.Context(), b)
+	if err != nil {
+		http.Error(w, "unable to read reviews", http.StatusBadGateway)
+		return
+	}
 	var matching []review
-	for page := 1; ; page++ {
-		var reviews []review
-		path := fmt.Sprintf("%s/reviews?limit=50&page=%d", pullPath(name, b.Number), page)
-		if err := c.gitea().call(r.Context(), "GET", path, nil, &reviews); err != nil {
-			http.Error(w, "unable to read reviews", http.StatusBadGateway)
-			return
-		}
-		for _, rev := range reviews {
-			if rev.ID > 0 && !rev.Dismissed && rev.User.ID == payload.Sender.ID &&
-				strings.EqualFold(rev.User.Login, payload.Sender.Login) && rev.State == expected &&
-				rev.CommitID == pr.Head.SHA && rev.Body == payload.Review.Content {
-				matching = append(matching, rev)
-			}
-		}
-		if len(reviews) < 50 {
-			break
+	for _, rev := range reviews {
+		if rev.ID > 0 && !rev.Dismissed && rev.User.ID == payload.Sender.ID &&
+			strings.EqualFold(rev.User.Login, payload.Sender.Login) && rev.State == expected &&
+			rev.CommitID == pr.Head.SHA && rev.Body == payload.Review.Content {
+			matching = append(matching, rev)
 		}
 	}
 	if len(matching) == 0 {
@@ -486,7 +480,9 @@ func (c *controller) webhook(w http.ResponseWriter, r *http.Request) {
 		}
 		for _, rev := range matching {
 			id := reviewJobID(repo.ID, b.Number, rev.ID)
-			if _, exists := s.Jobs[id]; !exists {
+			previous, exists := s.Jobs[id]
+			// A verified delivery can arrive just after polling discovers the same review.
+			if !exists || previous.Status == "awaiting_update" && current.ReviewerOverride == "" {
 				s.Jobs[id] = job{
 					ID: id, Binding: key, ReviewID: rev.ID, Reviewer: rev.User.Login,
 					BaseSHA: pr.Head.SHA, Status: "queued", CreatedAt: time.Now().UTC(),
@@ -759,7 +755,17 @@ func (c *controller) reconcileBinding(ctx context.Context, key string) {
 		return
 	}
 	if !b.Requested {
-		c.assign(ctx, key, b, pr, repo)
+		recovered, err := c.recoverReview(ctx, key, b, pr, repo.ID)
+		if err != nil {
+			if !errors.Is(err, errEmpty) {
+				log.Printf("recover existing review for %s: %v", key, err)
+			}
+		} else if recovered {
+			snapshot = c.db.snapshot()
+			b = snapshot.Bindings[key]
+		} else {
+			c.assign(ctx, key, b, pr, repo)
+		}
 	} else {
 		c.notifyInitialReview(ctx, key, b, repo, pr.Head.SHA)
 	}

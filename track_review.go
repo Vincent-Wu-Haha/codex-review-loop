@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -8,6 +9,45 @@ import (
 	"strings"
 	"time"
 )
+
+// Recover an already submitted review before assigning a new reviewer.
+func (c *controller) recoverReview(ctx context.Context, key string, b binding, pr pullRequest, repoID int64) (bool, error) {
+	reviews, err := c.gitea().pullReviews(ctx, b)
+	if err != nil {
+		return false, err
+	}
+	var latest review
+	for _, rev := range reviews {
+		if rev.ID <= 0 || rev.Dismissed || !commitID.MatchString(rev.CommitID) ||
+			(rev.State != "COMMENT" && rev.State != "REQUEST_CHANGES" && rev.State != "APPROVED") ||
+			rev.User.ID <= 0 || rev.User.ID == pr.User.ID || !userName.MatchString(rev.User.Login) ||
+			strings.EqualFold(rev.User.Login, pr.User.Login) {
+			continue
+		}
+		if rev.SubmittedAt.After(latest.SubmittedAt) || (rev.SubmittedAt.Equal(latest.SubmittedAt) && rev.ID > latest.ID) {
+			latest = rev
+		}
+	}
+	if latest.ID == 0 {
+		return false, nil
+	}
+	id := reviewJobID(repoID, b.Number, latest.ID)
+	return true, c.db.update(func(s *state) error {
+		current, ok := s.Bindings[key]
+		if !ok || current.Closed || current.Requested || current.ReviewerOverride != "" ||
+			current.Branch != b.Branch || s.Repositories[b.Repository].ID != repoID {
+			return errEmpty
+		}
+		current.Requested = true
+		current.Reviewers = nil
+		s.Bindings[key] = current
+		if _, exists := s.Jobs[id]; !exists {
+			s.Jobs[id] = job{ID: id, Binding: key, ReviewID: latest.ID, Reviewer: latest.User.Login,
+				BaseSHA: latest.CommitID, Status: "awaiting_update", CreatedAt: latest.SubmittedAt}
+		}
+		return nil
+	})
+}
 
 // Track a review handled outside the Loop without dispatching historical feedback to Codex.
 func (c *controller) trackReview(w http.ResponseWriter, r *http.Request) {
@@ -70,10 +110,15 @@ func (c *controller) trackReview(w http.ResponseWriter, r *http.Request) {
 			return errors.New("binding changed while verifying the review")
 		}
 		if j, exists := s.Jobs[tracked.ID]; exists {
-			if strings.EqualFold(current.ReviewerOverride, tracked.Reviewer) && j.Binding == key && j.BaseSHA == tracked.BaseSHA {
+			if j.Binding != key || j.BaseSHA != tracked.BaseSHA || !strings.EqualFold(j.Reviewer, tracked.Reviewer) {
+				return errors.New("the review is already tracked by the loop")
+			}
+			if strings.EqualFold(current.ReviewerOverride, tracked.Reviewer) {
 				return errEmpty
 			}
-			return errors.New("the review is already tracked by the loop")
+			if j.Status != "awaiting_update" {
+				return errors.New("the review is already tracked by the loop")
+			}
 		}
 		if current.ReviewerOverride != "" {
 			return errors.New("the binding already has a tracked external review")
