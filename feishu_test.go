@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -51,62 +52,61 @@ func TestFeishuAppListsGroupsAndSendsToSelection(t *testing.T) {
 		binding{Repository: "sample/demo", Number: 42},
 		job{ID: "1-42-5", Reviewer: "alex", NewSHA: strings.Repeat("a", 40)},
 		repository{FeishuChatID: "oc_second", ReviewerLinks: map[string]string{"ou_alex": "alex"}})
-	if err != nil || sent["receive_id"] != "oc_second" || !strings.Contains(sent["content"], "sample/demo/pulls/42") {
+	if err != nil || sent["receive_id"] != "oc_second" || sent["msg_type"] != "post" ||
+		!strings.Contains(sent["content"], "Review Loop · Ready for re-review") ||
+		!strings.Contains(sent["content"], `"tag":"at","user_id":"ou_alex"`) ||
+		!strings.Contains(sent["content"], "sample/demo/pulls/42") {
 		t.Fatalf("unexpected Feishu delivery: %v, %v", sent, err)
 	}
 }
 
-func TestInitialReviewNotificationForAnAlreadyAssignedPR(t *testing.T) {
-	var sent []map[string]string
-	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/auth/v3/tenant_access_token/internal":
-			jsonResponse(w, map[string]any{"code": 0, "tenant_access_token": "test-token"})
-		case "/im/v1/messages":
-			var input map[string]string
-			if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
-				t.Error(err)
+func TestInitialReviewRequestsGiteaWithoutNotifyingFeishu(t *testing.T) {
+	const name = "example/project"
+	for _, tc := range []struct {
+		name   string
+		chatID string
+	}{
+		{name: "app group", chatID: "oc_review"},
+		{name: "webhook fallback"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests atomic.Int32
+			fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method + " " + strings.TrimPrefix(r.URL.Path, "/api/v1/repos/"+name) {
+				case "GET /pulls/42":
+					jsonResponse(w, map[string]any{"state": "open", "user": identity{1, "author"},
+						"head": map[string]any{"ref": "work", "sha": strings.Repeat("a", 40), "repo": map[string]int{"id": 7}}})
+				case "GET /pulls/42/reviews":
+					jsonResponse(w, []review{})
+				case "POST /pulls/42/requested_reviewers":
+					requests.Add(1)
+					w.WriteHeader(http.StatusCreated)
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			defer fake.Close()
+			db, err := openStore(t.TempDir() + "/state.json")
+			if err != nil {
+				t.Fatal(err)
 			}
-			sent = append(sent, input)
-			jsonResponse(w, map[string]any{"code": 0, "data": map[string]any{
-				"message_id": "om_test", "mentions": []any{map[string]string{"key": "@one"}, map[string]string{"key": "@two"}},
-			}})
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer fake.Close()
-	db, err := openStore(t.TempDir() + "/state.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	b := binding{Repository: "example/project", Number: 42, Requested: true, Reviewers: []string{"alice", "bob"}}
-	repo := repository{
-		Name: b.Repository, FeishuChatID: "oc_review",
-		ReviewerLinks: map[string]string{"ou_alice": "alice", "ou_bob": "BOB"},
-	}
-	key := bindingKey(b.Repository, b.Number)
-	if err := db.update(func(s *state) error {
-		s.Repositories[repo.Name], s.Bindings[key] = repo, b
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	c := controller{db: db, git: gitea{base: "https://git.example.org"},
-		feishu: &feishuNotifier{client: fake.Client(), apiBase: fake.URL, appID: "test"}}
-	for range 2 {
-		c.notifyInitialReview(t.Context(), key, db.snapshot().Bindings[key], repo, strings.Repeat("a", 40))
-	}
-	if len(sent) != 1 {
-		t.Fatalf("sent %d initial notifications, expected one", len(sent))
-	}
-	if sent[0]["receive_id"] != "oc_review" || sent[0]["msg_type"] != "post" ||
-		!strings.Contains(sent[0]["content"], `"tag":"at","user_id":"ou_alice"`) ||
-		!strings.Contains(sent[0]["content"], `"tag":"at","user_id":"ou_bob"`) ||
-		!strings.Contains(sent[0]["content"], "example/project/pulls/42") {
-		t.Fatal("notification did not mention both reviewers in the selected group and link to the PR")
-	}
-	if got := db.snapshot().Bindings[key].InitialNotice; got != (feishuDelivery{"sent", "om_test", 2}) {
-		t.Fatalf("unexpected persisted receipt: %+v", got)
+			key := bindingKey(name, 42)
+			if err := db.update(func(s *state) error {
+				s.Repositories[name] = repository{ID: 7, Name: name, Reviewers: []string{"alice", "bob"}, FeishuChatID: tc.chatID}
+				s.Bindings[key] = binding{Repository: name, Number: 42, Branch: "work"}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			c := controller{db: db, git: gitea{fake.URL, "token", fake.Client()},
+				feishu: &feishuNotifier{client: fake.Client(), apiBase: fake.URL, appID: "test", hookURL: fake.URL + "/feishu"}}
+			for range 2 {
+				c.reconcileBinding(t.Context(), key)
+			}
+			if !db.snapshot().Bindings[key].Requested || requests.Load() != 1 {
+				t.Fatalf("expected one persisted Gitea review request, got %d requests", requests.Load())
+			}
+		})
 	}
 }
