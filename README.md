@@ -3,7 +3,7 @@
 Resume the right Codex session when an open Gitea PR changes or receives a review. The dashboard connects repositories and sets reviewers. Both loops can run on the same PR.
 
 - **Gitea Review Loop** resumes the reviewer session after the controller sees a new commit on the ready PR. The session reviews that commit and rechecks earlier findings.
-- **Gitea Commit Loop** resumes the authoring session when someone else submits a review of the current PR head. It can address actionable feedback, push a tested revision to the same PR, and request re-review after CI.
+- **Gitea Commit Loop** resumes the authoring session when someone else submits a review or an eligible reviewer posts a conversation comment on the PR. It can address actionable feedback, push a tested revision to the same PR, and request re-review after CI.
 
 ## Install
 
@@ -80,6 +80,8 @@ Omit `--thread` when `CODEX_THREAD_ID` identifies the current session. The revie
 
 The authoring session receives verified Gitea review batches submitted using **Comment**, **Request changes**, or **Approve**, including their inline comments. This includes reviewers who were not assigned in advance. Keep automatic revision sessions scoped to PRs where you are comfortable receiving feedback from anyone who has permission to submit a review. Reviews without actionable fixes produce no commit. A reviewer explicitly pinned by an administrator remains the author binding's sole reviewer.
 
+New PR conversation comments from configured or assigned reviewers also reach the authoring session. A pinned reviewer takes precedence. The controller verifies that the comment belongs to the bound PR and suppresses repeat deliveries. Conversation feedback stays informal, including comments that say a review passed. The session can report that feedback without a code change. Editing, deleting, or having posted a comment before the webhook subscription was enabled does not create a new task.
+
 ### Continue a review submitted outside the loop
 
 After binding the PR, an operator can use the controller's administrator endpoint `POST /admin/track-review` with the Gitea review ID and the confirmed reviewer. Use the HTTPS controller or an SSH tunnel and the same HTTP Basic authentication as the dashboard. For example:
@@ -92,8 +94,9 @@ The controller verifies the submitted comment or request for changes against Git
 
 ## Operation
 
-- The controller validates the signed webhook and confirms the reviewer, PR, commit, and review through the Gitea API. Feedback jobs are deduplicated by the Gitea review ID. Each session receives one active job at a time.
-- The signed `pull_request_sync` webhook schedules an immediate Gitea API check for the bound PR. The reviewer session receives the latest head as soon as the change is observed. Gitea re-review requests and Feishu reminders for recorded feedback wait for CI. The 15-second poll checks CI and recovers missed push deliveries. Configure existing Review Loop webhooks to include both `pull_request_review` and `pull_request_sync`.
+- The controller validates the signed webhook and confirms the reviewer, PR, commit, and feedback through the Gitea API. Feedback jobs are deduplicated by Gitea review ID or conversation comment ID. Each session receives one active job at a time.
+- The signed `pull_request_sync` webhook schedules an immediate Gitea API check for the bound PR. The reviewer session receives the latest head as soon as the change is observed. Gitea re-review requests and Feishu reminders for recorded feedback wait for CI. The 15-second poll checks CI and recovers missed push deliveries.
+- When upgrading, update the controller and worker binaries and install the latest skills. Save each enrolled repository from the dashboard to update its existing webhook with `pull_request_review`, `pull_request_sync`, and `pull_request_comment`.
 - Before requesting re-review or sending its Feishu reminder, the controller checks Gitea for a submitted review on the current head from the intended reviewer. An explicit approval at the start of a PR conversation comment, such as `✅ 复审通过（c3e0c5b）。`, also suppresses the reminder when it names the current commit. A failed lookup leaves the action pending for a later poll.
 - Jobs wait in durable storage while a worker is offline. A dispatched job stays visible until its original session reports a result. Inspect the worker log and resume the bound session if automatic resume fails. Dispatch is intentionally not retried automatically after an ambiguous handoff.
 - The worker queues job IDs and fixed instructions. Review content is fetched separately when the session reads the job. Keep the automation on repositories and reviewer accounts your team trusts, and keep the originating session's repository permissions scoped to the requested work.

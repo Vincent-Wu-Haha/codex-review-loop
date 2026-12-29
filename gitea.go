@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -25,6 +26,7 @@ type identity struct {
 type pullRequest struct {
 	Draft              bool
 	State              string
+	URL                string `json:"html_url"`
 	User               identity
 	RequestedReviewers []identity `json:"requested_reviewers"`
 	Head               struct {
@@ -50,6 +52,23 @@ type comment struct {
 	Position    int    `json:"position"`
 	OldPosition int    `json:"original_position"`
 	URL         string `json:"html_url"`
+}
+
+type discussionComment struct {
+	ID      int64
+	Body    string
+	User    identity
+	URL     string `json:"html_url"`
+	PullURL string `json:"pull_request_url"`
+}
+
+type responseError struct {
+	Method, Path string
+	Status       int
+}
+
+func (e *responseError) Error() string {
+	return fmt.Sprintf("%s %s returned HTTP %d", e.Method, e.Path, e.Status)
 }
 
 type gitea struct {
@@ -125,7 +144,7 @@ func request(ctx context.Context, client *http.Client, method, target, authoriza
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("%s %s returned HTTP %d", method, req.URL.Path, resp.StatusCode)
+		return &responseError{Method: method, Path: req.URL.Path, Status: resp.StatusCode}
 	}
 	if output == nil || resp.StatusCode == http.StatusNoContent {
 		return nil
@@ -197,6 +216,17 @@ func (g gitea) hasReviewedHead(ctx context.Context, b binding, reviewer, sha str
 	return false, nil
 }
 
+func (g gitea) pullComment(ctx context.Context, b binding, id int64) (discussionComment, error) {
+	var result discussionComment
+	path := fmt.Sprintf("%s/issues/comments/%d", b.Repository, id)
+	err := g.call(ctx, http.MethodGet, path, nil, &result)
+	var response *responseError
+	if errors.As(err, &response) && response.Status == http.StatusNotFound {
+		return discussionComment{}, nil
+	}
+	return result, err
+}
+
 func (g gitea) requestReview(ctx context.Context, b binding, users []string) error {
 	if len(users) == 0 {
 		return nil
@@ -222,7 +252,7 @@ func (g gitea) enableHook(ctx context.Context, repo, target, secret string) erro
 		Events       []string          `json:"events"`
 		BranchFilter string            `json:"branch_filter,omitempty"`
 	}{
-		Type: "gitea", Active: true, Events: []string{"pull_request_review", "pull_request_sync"},
+		Type: "gitea", Active: true, Events: []string{"pull_request_review", "pull_request_sync", "pull_request_comment"},
 		Config: map[string]string{"url": target, "content_type": "json", "secret": secret},
 	}
 	for _, hook := range hooks {
