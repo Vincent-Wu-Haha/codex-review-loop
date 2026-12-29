@@ -648,7 +648,7 @@ func (c *controller) result(w http.ResponseWriter, r *http.Request) {
 			return errEmpty
 		}
 		if input.Status == "updated" && current.NewSHA == input.SHA &&
-			(current.Status == "waiting_for_ci" || current.Status == "review_requested") {
+			(current.Status == "waiting_for_ci" || current.Status == "review_requested" || current.Status == "reviewed") {
 			return errEmpty
 		}
 		if current.Status != "dispatched" {
@@ -964,9 +964,10 @@ func (c *controller) notifyInitialReview(ctx context.Context, key string, b bind
 }
 
 func (c *controller) rereview(ctx context.Context, b binding, j job) {
+	git := c.gitea()
 	if c.requireCI {
 		var combined struct{ State string }
-		if err := c.gitea().call(ctx, "GET", b.Repository+"/commits/"+j.NewSHA+"/status", nil, &combined); err != nil {
+		if err := git.call(ctx, "GET", b.Repository+"/commits/"+j.NewSHA+"/status", nil, &combined); err != nil {
 			log.Printf("inspect CI for %s: %v", j.ID, err)
 			return
 		}
@@ -974,7 +975,12 @@ func (c *controller) rereview(ctx context.Context, b binding, j job) {
 			return
 		}
 	}
-	pr, err := c.gitea().pull(ctx, b)
+	reviewed, err := git.hasReviewedHead(ctx, b, j.Reviewer, j.NewSHA)
+	if err != nil {
+		log.Printf("check for existing re-review for %s: %v", j.ID, err)
+		return
+	}
+	pr, err := git.pull(ctx, b)
 	if err != nil {
 		log.Printf("verify re-review head for %s: %v", j.ID, err)
 		return
@@ -993,8 +999,12 @@ func (c *controller) rereview(ctx context.Context, b binding, j job) {
 			return
 		}
 	}
+	if reviewed {
+		c.finishJob(j.ID, "reviewed")
+		return
+	}
 	// Gitea's PR summary can list past reviewers. The request API deduplicates an active request.
-	if err := c.gitea().requestReview(ctx, b, []string{j.Reviewer}); err != nil {
+	if err := git.requestReview(ctx, b, []string{j.Reviewer}); err != nil {
 		log.Printf("request re-review for %s: %v", j.ID, err)
 		return
 	}
@@ -1036,10 +1046,33 @@ func (c *controller) setFeishuStatus(id, from, to string) bool {
 
 func (c *controller) notifyReviewer(ctx context.Context, b binding, j job) {
 	repo := c.db.snapshot().Repositories[b.Repository]
-	if !c.notifier().canNotify(j.Reviewer, repo.FeishuChatID) || !c.setFeishuStatus(j.ID, "pending", "sending") {
+	notifier := c.notifier()
+	if !notifier.canNotify(j.Reviewer, repo.FeishuChatID) {
 		return
 	}
-	if err := c.notifier().send(ctx, c.git.base, b, j, repo); err != nil {
+	git := c.gitea()
+	reviewed, err := git.hasReviewedHead(ctx, b, j.Reviewer, j.NewSHA)
+	if err != nil {
+		log.Printf("check for existing re-review before Feishu notification for %s: %v", j.ID, err)
+		return
+	}
+	if reviewed {
+		c.setFeishuStatus(j.ID, "pending", "superseded")
+		return
+	}
+	pr, err := git.pull(ctx, b)
+	if err != nil {
+		log.Printf("verify Feishu notification head for %s: %v", j.ID, err)
+		return
+	}
+	if pr.Head.SHA != j.NewSHA {
+		c.setFeishuStatus(j.ID, "pending", "superseded")
+		return
+	}
+	if pr.Draft || !validPull(pr, repo, b.Branch) || !c.setFeishuStatus(j.ID, "pending", "sending") {
+		return
+	}
+	if err := notifier.send(ctx, git.base, b, j, repo); err != nil {
 		log.Printf("Feishu notification for %s: %v", j.ID, err)
 		c.setFeishuStatus(j.ID, "sending", "failed")
 		return

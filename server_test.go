@@ -148,6 +148,8 @@ func TestReviewLifecycle(t *testing.T) {
 			w.WriteHeader(http.StatusCreated)
 		case "/pulls/42/reviews":
 			jsonResponse(w, reviews)
+		case "/issues/42/comments":
+			jsonResponse(w, []any{})
 		case "/pulls/42/reviews/5":
 			jsonResponse(w, feedback)
 		case "/pulls/42/reviews/5/comments":
@@ -428,6 +430,8 @@ func TestAuthorPushWaitsForLatestHeadCI(t *testing.T) {
 				status = "success"
 			}
 			jsonResponse(w, map[string]string{"state": status})
+		case "/pulls/42/reviews", "/issues/42/comments":
+			jsonResponse(w, []any{})
 		case "/pulls/42/requested_reviewers":
 			var body struct{ Reviewers []string }
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || !slices.Equal(body.Reviewers, []string{"reviewer"}) {
@@ -479,6 +483,101 @@ func TestAuthorPushWaitsForLatestHeadCI(t *testing.T) {
 	}
 }
 
+func TestReReviewChecksGiteaBeforeSending(t *testing.T) {
+	const name = "example/project"
+	const key = name + "#42"
+	base := strings.Repeat("a", 40)
+	head := "c3e0c5b" + strings.Repeat("b", 33)
+	reviewer := identity{2, "eleven"}
+	approval := review{ID: 6, User: reviewer, State: "APPROVED", CommitID: head}
+	oldApproval := review{ID: 6, User: reviewer, State: "APPROVED", CommitID: base}
+	for _, tc := range []struct {
+		name            string
+		reviews         []review
+		comment         string
+		commentUser     identity
+		commentsOffline bool
+		pendingFeishu   bool
+		wantStatus      string
+		wantFeishu      string
+		wantRequests    int32
+		wantMessages    int32
+	}{
+		{name: "formal approval without a webhook", reviews: []review{approval}, wantStatus: "reviewed"},
+		{name: "approval in PR conversation", comment: "✅ 复审通过（c3e0c5b）。上轮两条行评均已解决。", commentUser: reviewer, wantStatus: "reviewed"},
+		{name: "approval after request but before Feishu", comment: "✅ 复审通过（c3e0c5b）。", commentUser: reviewer, pendingFeishu: true,
+			wantStatus: "review_requested", wantFeishu: "superseded"},
+		{name: "older commit was approved", reviews: []review{oldApproval}, comment: "✅ 复审通过（aaaaaaa）。", commentUser: reviewer,
+			wantStatus: "review_requested", wantFeishu: "sent", wantRequests: 1, wantMessages: 1},
+		{name: "comment from a different user", comment: "复审通过（c3e0c5b）。", commentUser: identity{3, "another-reviewer"},
+			wantStatus: "review_requested", wantFeishu: "sent", wantRequests: 1, wantMessages: 1},
+		{name: "quoted approval is not a conclusion", comment: "> 复审通过（c3e0c5b）。\n\n还有问题。", commentUser: reviewer,
+			wantStatus: "review_requested", wantFeishu: "sent", wantRequests: 1, wantMessages: 1},
+		{name: "comments unavailable", commentsOffline: true, wantStatus: "waiting_for_ci"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests, messages atomic.Int32
+			fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method + " " + strings.TrimPrefix(r.URL.Path, "/api/v1/repos/"+name) {
+				case "GET /pulls/42":
+					jsonResponse(w, map[string]any{"state": "open", "user": identity{1, "author"},
+						"head": map[string]any{"ref": "work", "sha": head, "repo": map[string]int{"id": 7}}})
+				case "GET /commits/" + head + "/status":
+					jsonResponse(w, map[string]string{"state": "success"})
+				case "GET /pulls/42/reviews":
+					jsonResponse(w, tc.reviews)
+				case "GET /issues/42/comments":
+					if tc.commentsOffline {
+						w.WriteHeader(http.StatusBadGateway)
+						return
+					}
+					var comments []map[string]any
+					if tc.comment != "" {
+						comments = append(comments, map[string]any{"id": 13, "body": tc.comment, "user": tc.commentUser})
+					}
+					jsonResponse(w, comments)
+				case "POST /pulls/42/requested_reviewers":
+					requests.Add(1)
+					w.WriteHeader(http.StatusCreated)
+				case "POST /feishu":
+					messages.Add(1)
+					jsonResponse(w, map[string]int{"code": 0})
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			defer fake.Close()
+			db, err := openStore(filepath.Join(t.TempDir(), "state.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			j := job{ID: "7-42-5", Binding: key, ReviewID: 5, Reviewer: reviewer.Login, BaseSHA: base, NewSHA: head, Status: "waiting_for_ci"}
+			if tc.pendingFeishu {
+				j.Status, j.FeishuStatus = "review_requested", "pending"
+			}
+			if err := db.update(func(s *state) error {
+				s.Repositories[name] = repository{ID: 7, Name: name, DefaultBranch: "main"}
+				s.Bindings[key] = binding{Repository: name, Number: 42, Branch: "work", Requested: true}
+				s.Jobs[j.ID] = j
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			c := &controller{db: db, git: gitea{fake.URL, "token", fake.Client()}, requireCI: true,
+				feishu: &feishuNotifier{client: fake.Client(), hookURL: fake.URL + "/feishu"}}
+			for range 3 {
+				c.reconcile(t.Context())
+			}
+			got := db.snapshot().Jobs[j.ID]
+			if got.Status != tc.wantStatus || got.FeishuStatus != tc.wantFeishu || requests.Load() != tc.wantRequests || messages.Load() != tc.wantMessages {
+				t.Errorf("got status %q, Feishu %q, %d requests and %d messages. Want %q, %q, %d and %d",
+					got.Status, got.FeishuStatus, requests.Load(), messages.Load(), tc.wantStatus, tc.wantFeishu, tc.wantRequests, tc.wantMessages)
+			}
+		})
+	}
+}
+
 func TestSyncWebhookChecksBoundPRBeforePoll(t *testing.T) {
 	const repo = "example/project"
 	key := bindingKey(repo, 42)
@@ -501,6 +600,8 @@ func TestSyncWebhookChecksBoundPRBeforePoll(t *testing.T) {
 				pendingChecks.Add(1)
 			}
 			jsonResponse(w, map[string]string{"state": status})
+		case "/pulls/42/reviews", "/issues/42/comments":
+			jsonResponse(w, []any{})
 		case "/pulls/42/requested_reviewers":
 			requests.Add(1)
 			w.WriteHeader(http.StatusCreated)
