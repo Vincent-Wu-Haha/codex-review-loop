@@ -495,8 +495,7 @@ export default function App() {
               </VStack>
             ) : section === sections[1] ? (
               <VStack gap={4}>
-                <ReviewerMappings repositories={repositories}
-                  ready={Boolean(dashboard?.GiteaReady && dashboard.FeishuGroupsAvailable)} />
+                <ReviewerMappings ready={Boolean(dashboard?.GiteaReady && dashboard.FeishuGroupsAvailable)} />
                 <Divider />
                 <form onSubmit={saveConnections}>
                 <VStack gap={4}>

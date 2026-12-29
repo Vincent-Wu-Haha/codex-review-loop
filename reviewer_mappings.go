@@ -3,12 +3,13 @@ package main
 import (
 	"errors"
 	"net/http"
+	"net/mail"
 	"slices"
 	"strings"
 )
 
 type reviewerMapping struct {
-	Login, Repository, GroupID, MemberID, MemberName, AppID string
+	Login, FeishuEmail, MemberID, MemberName, AppID string
 }
 
 func (c *controller) listReviewerMappings(w http.ResponseWriter, _ *http.Request) {
@@ -23,18 +24,14 @@ func (c *controller) listReviewerMappings(w http.ResponseWriter, _ *http.Request
 }
 
 func (c *controller) saveReviewerMapping(w http.ResponseWriter, r *http.Request) {
-	var input struct{ Repository, GroupID, MemberID, PreviousMemberID string }
+	var input struct{ FeishuEmail, PreviousMemberID string }
 	if !readJSON(w, r, &input) {
 		return
 	}
-	login, repo := r.PathValue("login"), c.repoFrom(input.Repository)
-	if !userName.MatchString(login) || !repoName.MatchString(repo) || !strings.HasPrefix(input.GroupID, "oc_") ||
-		!userName.MatchString(input.GroupID) || !strings.HasPrefix(input.MemberID, "ou_") || !userName.MatchString(input.MemberID) {
-		http.Error(w, "select a Gitea account and Feishu group member", http.StatusBadRequest)
-		return
-	}
-	if _, ok := c.db.snapshot().Repositories[repo]; !ok {
-		http.Error(w, "select a connected Gitea repository", http.StatusNotFound)
+	login, email := r.PathValue("login"), strings.TrimSpace(input.FeishuEmail)
+	address, err := mail.ParseAddress(email)
+	if !userName.MatchString(login) || len(email) > 254 || err != nil || address.Address != email {
+		http.Error(w, "enter a Gitea username and a Feishu work email", http.StatusBadRequest)
 		return
 	}
 	n := c.notifier()
@@ -42,29 +39,22 @@ func (c *controller) saveReviewerMapping(w http.ResponseWriter, r *http.Request)
 		http.Error(w, "configure a Feishu app first", http.StatusServiceUnavailable)
 		return
 	}
-	accounts, err := c.gitea().reviewerAccounts(r.Context(), repo)
+	account, err := c.gitea().user(r.Context(), login)
+	if err != nil || account.ID <= 0 || !strings.EqualFold(account.Login, login) {
+		http.Error(w, "unable to verify the Gitea username", http.StatusBadGateway)
+		return
+	}
+	memberID, err := n.openIDByEmail(r.Context(), email)
 	if err != nil {
-		http.Error(w, "unable to verify Gitea accounts", http.StatusBadGateway)
+		http.Error(w, "unable to look up the Feishu email; check the app's contact lookup permission", http.StatusBadGateway)
 		return
 	}
-	account := slices.IndexFunc(accounts, func(a reviewerAccount) bool { return strings.EqualFold(a.Login, login) })
-	if account < 0 {
-		http.Error(w, "the Gitea account is not an eligible reviewer for this repository", http.StatusConflict)
+	if memberID == "" {
+		http.Error(w, "no Feishu account was found for this work email", http.StatusNotFound)
 		return
 	}
-	members, err := n.groupMembers(r.Context(), input.GroupID)
-	if err != nil {
-		http.Error(w, "unable to verify Feishu group members", http.StatusBadGateway)
-		return
-	}
-	member := slices.IndexFunc(members, func(m groupMember) bool { return m.ID == input.MemberID })
-	if member < 0 {
-		http.Error(w, "select a member of the Feishu group", http.StatusConflict)
-		return
-	}
-	key := strings.ToLower(accounts[account].Login)
-	link := reviewerMapping{Login: accounts[account].Login, Repository: repo, GroupID: input.GroupID,
-		MemberID: members[member].ID, MemberName: members[member].Name, AppID: n.appID}
+	key := strings.ToLower(account.Login)
+	link := reviewerMapping{Login: account.Login, FeishuEmail: email, MemberID: memberID, AppID: n.appID}
 	err = c.db.update(func(s *state) error {
 		appID := s.Settings.FeishuAppID
 		if appID == "" && c.feishu != nil {
@@ -82,7 +72,7 @@ func (c *controller) saveReviewerMapping(w http.ResponseWriter, r *http.Request)
 		}
 		for other, saved := range s.ReviewerMappings {
 			if other != key && saved.AppID == appID && saved.MemberID == link.MemberID {
-				return errors.New("this Feishu member is already linked to another Gitea account")
+				return errors.New("this Feishu account is already linked to another Gitea account")
 			}
 		}
 		if s.ReviewerMappings == nil {

@@ -132,6 +132,12 @@ func (g gitea) call(ctx context.Context, method, path string, input, output any)
 	return request(ctx, g.client, method, g.base+"/api/v1/repos/"+path, "token "+g.token, input, output)
 }
 
+func (g gitea) user(ctx context.Context, login string) (identity, error) {
+	var user identity
+	err := request(ctx, g.client, http.MethodGet, g.base+"/api/v1/users/"+url.PathEscape(login), "token "+g.token, nil, &user)
+	return user, err
+}
+
 func pullPath(repo string, number int) string {
 	return repo + "/pulls/" + strconv.Itoa(number)
 }

@@ -157,6 +157,37 @@ func (n *feishuNotifier) appToken(ctx context.Context) (string, error) {
 	return result.Token, nil
 }
 
+func (n *feishuNotifier) openIDByEmail(ctx context.Context, email string) (string, error) {
+	token, err := n.appToken(ctx)
+	if err != nil {
+		return "", err
+	}
+	var response struct {
+		Data struct {
+			Users []struct {
+				Email string `json:"email"`
+				ID    string `json:"user_id"`
+			} `json:"user_list"`
+		} `json:"data"`
+	}
+	err = n.call(ctx, http.MethodPost, n.apiBase+"/contact/v3/users/batch_get_id?user_id_type=open_id", token,
+		map[string][]string{"emails": {email}}, &response)
+	if err != nil {
+		return "", err
+	}
+	var id string
+	for _, user := range response.Data.Users {
+		if !strings.EqualFold(user.Email, email) || !strings.HasPrefix(user.ID, "ou_") || !userName.MatchString(user.ID) {
+			continue
+		}
+		if id != "" && id != user.ID {
+			return "", errors.New("Feishu returned multiple identities for one email")
+		}
+		id = user.ID
+	}
+	return id, nil
+}
+
 type feishuGroup struct {
 	ID   string `json:"chat_id"`
 	Name string `json:"name"`
