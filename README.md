@@ -69,6 +69,16 @@ codex-review-loop bind --repo owner/repository --pr 42 --thread 01234567-0123-41
 
 Omit `--thread` when `CODEX_THREAD_ID` is available. A draft gets its first review request when it becomes ready. Ask an assigned reviewer to submit a Gitea review using **Comment** or **Request changes**. The loop handles submitted review batches and their inline comments.
 
+### Continue a review submitted outside the loop
+
+After binding the PR, an operator can use the controller's administrator endpoint `POST /admin/track-review` with the Gitea review ID and the confirmed reviewer. Use the HTTPS controller or an SSH tunnel and the same HTTP Basic authentication as the dashboard. For example:
+
+```json
+{"Repository":"owner/repository","Number":42,"ReviewID":123,"Reviewer":"reviewer-login"}
+```
+
+The controller verifies the submitted comment or request for changes against Gitea and keeps that reviewer for this binding. It waits for a new head or for CI on the current updated head, then requests re-review. Existing requested reviewers in Gitea can be managed separately by a maintainer. Historical feedback is recorded without waking the Codex session. In-flight work takes precedence and an identical retry returns the existing task.
+
 ## Operation
 
 - The controller validates the signed webhook and confirms the eligible reviewer, PR, commit, and review through the Gitea API. Jobs are keyed by the Gitea review ID and dispatched one at a time per session.

@@ -26,15 +26,16 @@ type feishuDelivery struct {
 }
 
 type binding struct {
-	Repository    string
-	Number        int
-	Host          string
-	Thread        string
-	Branch        string
-	Reviewers     []string
-	Requested     bool
-	InitialNotice feishuDelivery
-	Closed        bool
+	Repository       string
+	Number           int
+	Host             string
+	Thread           string
+	Branch           string
+	Reviewers        []string
+	ReviewerOverride string
+	Requested        bool
+	InitialNotice    feishuDelivery
+	Closed           bool
 }
 
 type job struct {

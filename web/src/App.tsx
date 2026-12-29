@@ -70,6 +70,7 @@ const sections = ['Repositories', 'Connections', 'Activity'];
 const labels: Record<string, string> = {
   queued: 'Waiting for host',
   dispatched: 'Awaiting session result',
+  awaiting_update: 'Waiting for author update',
   waiting_for_ci: 'Waiting for CI',
   needs_attention: 'Needs attention',
   review_requested: 'Review requested',

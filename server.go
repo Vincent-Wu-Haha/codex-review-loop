@@ -77,6 +77,7 @@ func (c *controller) routes() http.Handler {
 	mux.Handle("GET /admin/reviewer-options", c.admin(http.HandlerFunc(c.reviewerOptions)))
 	mux.Handle("POST /admin/settings", c.admin(http.HandlerFunc(c.saveSettings)))
 	mux.Handle("POST /admin/repositories", c.admin(http.HandlerFunc(c.addRepo)))
+	mux.Handle("POST /admin/track-review", c.admin(http.HandlerFunc(c.trackReview)))
 	mux.HandleFunc("POST /webhooks/gitea", c.webhook)
 	mux.HandleFunc("POST /worker/bind", c.bind)
 	mux.HandleFunc("POST /worker/claim", c.claim)
@@ -144,6 +145,10 @@ func readJSON(w http.ResponseWriter, r *http.Request, value any) bool {
 
 func bindingKey(repo string, number int) string {
 	return fmt.Sprintf("%s#%d", repo, number)
+}
+
+func reviewJobID(repoID int64, number int, reviewID int64) string {
+	return fmt.Sprintf("%d-%d-%d", repoID, number, reviewID)
 }
 
 func (c *controller) view(w http.ResponseWriter, _ *http.Request) {
@@ -279,7 +284,7 @@ func (c *controller) addRepo(w http.ResponseWriter, r *http.Request) {
 		changedReviewers := !slices.Equal(previous.Reviewers, users)
 		if changedReviewers || previous.FeishuChatID != input.FeishuChatID {
 			for key, b := range s.Bindings {
-				if b.Repository == name && !b.Closed {
+				if b.Repository == name && !b.Closed && b.ReviewerOverride == "" {
 					b.InitialNotice = feishuDelivery{}
 					if changedReviewers {
 						b.Reviewers = nil
@@ -432,12 +437,16 @@ func (c *controller) webhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	err = c.db.update(func(s *state) error {
+		current, exists := s.Bindings[key]
+		if !exists || current.Closed || current.Branch != b.Branch || !loginIn(current.Reviewers, payload.Sender.Login) {
+			return errEmpty
+		}
 		for _, rev := range reviews {
 			if rev.ID <= 0 || rev.Dismissed || rev.User.ID != payload.Sender.ID ||
 				rev.State != expected || rev.CommitID != pr.Head.SHA || rev.Body != payload.Review.Content {
 				continue
 			}
-			id := fmt.Sprintf("%d-%d-%d", repo.ID, b.Number, rev.ID)
+			id := reviewJobID(repo.ID, b.Number, rev.ID)
 			if _, exists := s.Jobs[id]; !exists {
 				s.Jobs[id] = job{
 					ID: id, Binding: key, ReviewID: rev.ID, Reviewer: rev.User.Login,
@@ -447,6 +456,10 @@ func (c *controller) webhook(w http.ResponseWriter, r *http.Request) {
 		}
 		return nil
 	})
+	if errors.Is(err, errEmpty) {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	if err != nil {
 		http.Error(w, "unable to persist review", http.StatusInternalServerError)
 		return
@@ -680,7 +693,7 @@ func (c *controller) reconcileBinding(ctx context.Context, key string) {
 		c.notifyInitialReview(ctx, key, b, repo, pr.Head.SHA)
 	}
 	for _, j := range snapshot.Jobs {
-		if j.Binding != key {
+		if j.Binding != key || b.ReviewerOverride != "" && !strings.EqualFold(j.Reviewer, b.ReviewerOverride) {
 			continue
 		}
 		j = c.observeReviewHead(j, pr.Head.SHA)
@@ -700,7 +713,7 @@ func (c *controller) reconcileBinding(ctx context.Context, key string) {
 // A push from the author or a maintainer can supersede feedback before a worker reports a result.
 func (c *controller) observeReviewHead(j job, head string) job {
 	switch j.Status {
-	case "queued", "dispatched", "needs_attention", "stale":
+	case "queued", "dispatched", "awaiting_update", "needs_attention", "stale":
 		if head == j.BaseSHA || j.NewSHA != "" {
 			return j
 		}
@@ -713,7 +726,9 @@ func (c *controller) observeReviewHead(j job, head string) job {
 	}
 	updated := j
 	err := c.db.update(func(s *state) error {
-		if s.Jobs[j.ID] != j || s.Bindings[j.Binding].Closed {
+		current := s.Bindings[j.Binding]
+		if s.Jobs[j.ID] != j || current.Closed ||
+			current.ReviewerOverride != "" && !strings.EqualFold(j.Reviewer, current.ReviewerOverride) {
 			return errEmpty
 		}
 		updated.Status = "waiting_for_ci"
@@ -750,7 +765,7 @@ func (c *controller) closeBinding(key string) {
 		b.Closed = true
 		s.Bindings[key] = b
 		for id, j := range s.Jobs {
-			if j.Binding == key && (j.Status == "queued" || j.Status == "waiting_for_ci" || j.Status == "dispatched") {
+			if j.Binding == key && (j.Status == "queued" || j.Status == "waiting_for_ci" || j.Status == "dispatched" || j.Status == "awaiting_update") {
 				j.Status = "stale"
 				s.Jobs[id] = j
 			}
@@ -779,11 +794,16 @@ func (c *controller) assign(ctx context.Context, key string, b binding, pr pullR
 	// Save eligible reviewers before sending the request, so early feedback can be accepted.
 	if err := c.db.update(func(s *state) error {
 		current := s.Bindings[key]
+		if current.Closed || current.ReviewerOverride != "" {
+			return errEmpty
+		}
 		current.Reviewers = users
 		s.Bindings[key] = current
 		return nil
 	}); err != nil {
-		log.Printf("persist reviewers for %s: %v", key, err)
+		if !errors.Is(err, errEmpty) {
+			log.Printf("persist reviewers for %s: %v", key, err)
+		}
 		return
 	}
 	needed := slices.DeleteFunc(slices.Clone(users), func(login string) bool {
@@ -805,13 +825,13 @@ func (c *controller) assign(ctx context.Context, key string, b binding, pr pullR
 
 func (c *controller) notifyInitialReview(ctx context.Context, key string, b binding, repo repository, sha string) {
 	notifier := c.notifier()
-	if b.InitialNotice.Status != "" || len(b.Reviewers) == 0 || notifier == nil ||
+	if b.ReviewerOverride != "" || b.InitialNotice.Status != "" || len(b.Reviewers) == 0 || notifier == nil ||
 		!(notifier.hookURL != "" || (notifier.appID != "" && repo.FeishuChatID != "")) {
 		return
 	}
 	if err := c.db.update(func(s *state) error {
 		current := s.Bindings[key]
-		if current.Closed || !current.Requested || current.InitialNotice.Status != "" ||
+		if current.Closed || current.ReviewerOverride != "" || !current.Requested || current.InitialNotice.Status != "" ||
 			!slices.Equal(current.Reviewers, b.Reviewers) || s.Repositories[b.Repository].FeishuChatID != repo.FeishuChatID {
 			return errors.New("initial review notification state changed")
 		}
@@ -857,18 +877,23 @@ func (c *controller) rereview(ctx context.Context, b binding, j job) {
 		return
 	}
 	snapshot := c.db.snapshot()
-	if snapshot.Jobs[j.ID] != j || pr.Head.SHA != j.NewSHA || pr.Draft ||
+	current := snapshot.Bindings[j.Binding]
+	if snapshot.Jobs[j.ID] != j || current.Closed ||
+		current.ReviewerOverride != "" && !strings.EqualFold(j.Reviewer, current.ReviewerOverride) ||
+		pr.Head.SHA != j.NewSHA || pr.Draft ||
 		!validPull(pr, snapshot.Repositories[b.Repository], b.Branch) {
 		return
 	}
-	alreadyRequested := slices.ContainsFunc(pr.RequestedReviewers, func(u identity) bool {
-		return strings.EqualFold(j.Reviewer, u.Login)
-	})
-	if !alreadyRequested {
-		if err := c.gitea().requestReview(ctx, b, []string{j.Reviewer}); err != nil {
-			log.Printf("request re-review for %s: %v", j.ID, err)
+	for _, other := range snapshot.Jobs {
+		if other.ID != j.ID && other.Binding == j.Binding && other.BaseSHA == j.NewSHA && strings.EqualFold(other.Reviewer, j.Reviewer) {
+			c.finishJob(j.ID, "stale")
 			return
 		}
+	}
+	// Gitea's PR summary can list past reviewers. The request API deduplicates an active request.
+	if err := c.gitea().requestReview(ctx, b, []string{j.Reviewer}); err != nil {
+		log.Printf("request re-review for %s: %v", j.ID, err)
+		return
 	}
 	c.finishJob(j.ID, "review_requested")
 }
