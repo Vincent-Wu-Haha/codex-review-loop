@@ -198,8 +198,13 @@ func (n *feishuNotifier) groups(ctx context.Context) ([]feishuGroup, error) {
 	if err != nil {
 		return nil, err
 	}
+	return n.groupsWithToken(ctx, token)
+}
+
+func (n *feishuNotifier) groupsWithToken(ctx context.Context, token string) ([]feishuGroup, error) {
 	groups := []feishuGroup{}
 	page := ""
+	seen := map[string]bool{}
 	for {
 		endpoint := n.apiBase + "/im/v1/chats?page_size=100&page_token=" + url.QueryEscape(page)
 		var result struct {
@@ -216,10 +221,11 @@ func (n *feishuNotifier) groups(ctx context.Context) ([]feishuGroup, error) {
 		if !result.Data.More {
 			return groups, nil
 		}
-		if result.Data.Next == "" || result.Data.Next == page {
+		if result.Data.Next == "" || seen[result.Data.Next] {
 			return nil, errors.New("invalid Feishu group pagination")
 		}
 		page = result.Data.Next
+		seen[page] = true
 	}
 }
 

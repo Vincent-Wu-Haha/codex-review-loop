@@ -84,22 +84,27 @@ func (c *controller) searchMappingFeishuUsers(w http.ResponseWriter, r *http.Req
 			options = append(options, mappingUserOption{ID: id, Label: query, Email: query})
 		}
 	} else {
-		// Existing central identities can be offered without reading the tenant contact list.
+		users, err := n.botVisibleUsers(r.Context())
+		if err != nil {
+			http.Error(w, "unable to load users visible to the Feishu bot", http.StatusBadGateway)
+			return
+		}
 		needle := strings.ToLower(query)
-		for _, link := range c.db.snapshot().ReviewerMappings {
-			if link.AppID == n.appID && link.FeishuEmail != "" &&
-				strings.Contains(strings.ToLower(link.MemberName+" "+link.FeishuEmail), needle) {
-				label := link.FeishuEmail
-				if link.MemberName != "" {
-					label = link.MemberName + " · " + label
-				}
-				options = append(options, mappingUserOption{ID: link.MemberID, Label: label, Email: link.FeishuEmail})
+		for id, user := range users {
+			label := user.Name
+			if label == "" {
+				label = id
+			}
+			if strings.Contains(strings.ToLower(label), needle) {
+				options = append(options, mappingUserOption{ID: id, Label: label})
 			}
 		}
-		slices.SortFunc(options, func(a, b mappingUserOption) int { return strings.Compare(a.Label, b.Label) })
-		if len(options) > 15 {
-			options = options[:15]
-		}
+		slices.SortFunc(options, func(a, b mappingUserOption) int {
+			if cmp := strings.Compare(a.Label, b.Label); cmp != 0 {
+				return cmp
+			}
+			return strings.Compare(a.ID, b.ID)
+		})
 	}
 	jsonResponse(w, options)
 }
@@ -121,8 +126,9 @@ func (c *controller) saveReviewerMapping(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	login, email := r.PathValue("login"), strings.TrimSpace(input.FeishuEmail)
-	if !userName.MatchString(login) || !validWorkEmail(email) {
-		http.Error(w, "enter a Gitea username and a Feishu work email", http.StatusBadRequest)
+	if !userName.MatchString(login) || (email == "" && !validFeishuMemberID(input.SelectedMemberID)) ||
+		(email != "" && !validWorkEmail(email)) {
+		http.Error(w, "select a Gitea user and a Feishu user", http.StatusBadRequest)
 		return
 	}
 	n := c.notifier()
@@ -135,21 +141,35 @@ func (c *controller) saveReviewerMapping(w http.ResponseWriter, r *http.Request)
 		http.Error(w, "unable to verify the Gitea username", http.StatusBadGateway)
 		return
 	}
-	memberID, err := n.openIDByEmail(r.Context(), email)
-	if err != nil {
-		http.Error(w, "unable to look up the Feishu email; check the app's contact lookup permission", http.StatusBadGateway)
-		return
-	}
-	if memberID == "" {
-		http.Error(w, "no Feishu account was found for this work email", http.StatusNotFound)
-		return
-	}
-	if input.SelectedMemberID != "" && memberID != input.SelectedMemberID {
-		http.Error(w, "the Feishu identity changed, search and select the user again", http.StatusConflict)
-		return
-	}
 	key := strings.ToLower(account.Login)
-	link := reviewerMapping{Login: account.Login, FeishuEmail: email, MemberID: memberID, AppID: n.appID}
+	link := reviewerMapping{Login: account.Login, FeishuEmail: email, AppID: n.appID}
+	if email == "" {
+		users, err := n.botVisibleUsers(r.Context())
+		if err != nil {
+			http.Error(w, "unable to verify the selected Feishu user", http.StatusBadGateway)
+			return
+		}
+		member, ok := users[input.SelectedMemberID]
+		if !ok {
+			http.Error(w, "the selected user is not visible to the Feishu bot", http.StatusNotFound)
+			return
+		}
+		link.MemberID, link.MemberName = member.ID, member.Name
+	} else {
+		link.MemberID, err = n.openIDByEmail(r.Context(), email)
+		if err != nil {
+			http.Error(w, "unable to look up the Feishu email", http.StatusBadGateway)
+			return
+		}
+		if link.MemberID == "" {
+			http.Error(w, "no Feishu account was found for this work email", http.StatusNotFound)
+			return
+		}
+		if input.SelectedMemberID != "" && link.MemberID != input.SelectedMemberID {
+			http.Error(w, "the Feishu identity changed, search and select the user again", http.StatusConflict)
+			return
+		}
+	}
 	err = c.db.update(func(s *state) error {
 		appID := s.Settings.FeishuAppID
 		if appID == "" && c.feishu != nil {
@@ -159,6 +179,9 @@ func (c *controller) saveReviewerMapping(w http.ResponseWriter, r *http.Request)
 			return errors.New("Feishu app changed, reload the connection settings")
 		}
 		current := s.ReviewerMappings[key]
+		if current.AppID == link.AppID && current.MemberID == link.MemberID && link.FeishuEmail == "" {
+			link.FeishuEmail = current.FeishuEmail
+		}
 		if current == link {
 			return errEmpty
 		}
@@ -183,10 +206,14 @@ func (c *controller) saveReviewerMapping(w http.ResponseWriter, r *http.Request)
 	jsonResponse(w, link)
 }
 
+func validFeishuMemberID(id string) bool {
+	return strings.HasPrefix(id, "ou_") && userName.MatchString(id)
+}
+
 func (c *controller) deleteReviewerMapping(w http.ResponseWriter, r *http.Request) {
 	key := strings.ToLower(r.PathValue("login"))
 	previous := r.URL.Query().Get("member")
-	if !userName.MatchString(key) || !strings.HasPrefix(previous, "ou_") || !userName.MatchString(previous) {
+	if !userName.MatchString(key) || !validFeishuMemberID(previous) {
 		http.Error(w, "select a mapping to remove", http.StatusBadRequest)
 		return
 	}
