@@ -31,6 +31,7 @@ type binding struct {
 	Host             string
 	Thread           string
 	Branch           string
+	ReviewHead       string `json:",omitempty"`
 	Reviewers        []string
 	ReviewerOverride string
 	Requested        bool

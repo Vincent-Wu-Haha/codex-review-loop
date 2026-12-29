@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -115,6 +116,8 @@ func TestReviewLifecycle(t *testing.T) {
 	)
 	baseSHA := strings.Repeat("a", 40)
 	newSHA := strings.Repeat("b", 40)
+	feedback := review{ID: 5, User: identity{2, "reviewer"}, State: "REQUEST_CHANGES", CommitID: baseSHA, Body: "Please cover the edge case."}
+	approval := review{ID: 6, User: identity{2, "reviewer"}, State: "APPROVED", CommitID: newSHA, Body: "Looks good."}
 	head, ci, draft := baseSHA, "pending", true
 	reviewRequests := 0
 	hooks := 0
@@ -143,9 +146,9 @@ func TestReviewLifecycle(t *testing.T) {
 			reviewRequests++
 			w.WriteHeader(http.StatusCreated)
 		case "/pulls/42/reviews":
-			jsonResponse(w, []review{{ID: 5, User: identity{2, "reviewer"}, State: "REQUEST_CHANGES", CommitID: baseSHA, Body: "Please cover the edge case."}})
+			jsonResponse(w, []review{feedback, approval})
 		case "/pulls/42/reviews/5":
-			jsonResponse(w, review{ID: 5, User: identity{2, "reviewer"}, State: "REQUEST_CHANGES", CommitID: baseSHA, Body: "Please cover the edge case."})
+			jsonResponse(w, feedback)
 		case "/pulls/42/reviews/5/comments":
 			jsonResponse(w, []comment{{Path: "example.go", Body: "Exercise the empty argument."}})
 		case "/commits/" + newSHA + "/status":
@@ -179,11 +182,14 @@ func TestReviewLifecycle(t *testing.T) {
 		case "worker":
 			req.Header.Set("X-Review-Host", "workstation")
 			req.Header.Set("Authorization", "Bearer "+token)
-		case "webhook":
+		case "webhook", "approval":
 			sig := hmac.New(sha256.New, []byte(hook))
 			sig.Write([]byte(body))
 			req.Header.Set("X-Gitea-Signature", hex.EncodeToString(sig.Sum(nil)))
 			req.Header.Set("X-Gitea-Event-Type", "pull_request_review_rejected")
+			if access == "approval" {
+				req.Header.Set("X-Gitea-Event-Type", "pull_request_review_approved")
+			}
 		}
 		w := httptest.NewRecorder()
 		handler.ServeHTTP(w, req)
@@ -193,7 +199,7 @@ func TestReviewLifecycle(t *testing.T) {
 		return w
 	}
 
-	send("POST", "/admin/repositories", `{"Repository":"example/project","Reviewers":"reviewer"}`, "admin", 204)
+	send("POST", "/admin/repositories", `{"Repository":"example/project","Reviewers":"assigned-reviewer"}`, "admin", 204)
 	if hooks != 1 {
 		t.Fatal("expected one Gitea webhook")
 	}
@@ -212,6 +218,7 @@ func TestReviewLifecycle(t *testing.T) {
 		"sender":{"id":2,"login":"reviewer"},"review":{"content":"Please cover the edge case."}}`
 	send("POST", "/webhooks/gitea", payload, "", 401)
 	send("POST", "/webhooks/gitea", strings.ReplaceAll(payload, `"login":"reviewer"`, `"login":"outsider"`), "webhook", 204)
+	send("POST", "/webhooks/gitea", strings.ReplaceAll(payload, `"id":2,"login":"reviewer"`, `"id":1,"login":"author"`), "webhook", 204)
 	send("POST", "/worker/claim", "", "worker", 204)
 	send("POST", "/webhooks/gitea", payload, "webhook", 202)
 	send("POST", "/webhooks/gitea", payload, "webhook", 202)
@@ -225,6 +232,7 @@ func TestReviewLifecycle(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &task); err != nil || task.Binding.Thread != thread {
 		t.Fatalf("job did not resolve to the original Codex thread: %v", err)
 	}
+	checkCodexSkill(t, task, "gitea-commit-loop")
 	send("POST", "/worker/claim", "", "worker", 204)
 	w = send("GET", "/worker/jobs/"+task.Job.ID, "", "worker", 200)
 	if !strings.Contains(w.Body.String(), "Exercise the empty argument.") {
@@ -244,6 +252,147 @@ func TestReviewLifecycle(t *testing.T) {
 	c.reconcile(context.Background())
 	if reviewRequests != 2 || c.db.snapshot().Jobs[task.Job.ID].Status != "review_requested" {
 		t.Fatal("expected one re-review request after passing CI")
+	}
+	send("POST", "/webhooks/gitea", payload, "webhook", 204)
+	send("POST", "/webhooks/gitea", strings.ReplaceAll(payload, feedback.Body, approval.Body), "approval", 202)
+	w = send("POST", "/worker/claim", "", "worker", 200)
+	if err := json.Unmarshal(w.Body.Bytes(), &task); err != nil || task.Job.ReviewID != approval.ID ||
+		task.Job.BaseSHA != newSHA || task.Binding.Thread != thread {
+		t.Fatalf("approval on the new head did not reach the same authoring session: %+v, %v", task, err)
+	}
+}
+
+func TestReviewerSessionTracksLatestHead(t *testing.T) {
+	const name = "example/project"
+	const reviewerThread = "01234567-0123-4123-8123-0123456789ab"
+	const authorThread = "11234567-0123-4123-8123-0123456789ab"
+	const token = "fixture-worker-token-123456"
+	base := strings.Repeat("a", 40)
+	first := strings.Repeat("b", 40)
+	second := strings.Repeat("c", 40)
+	var head atomic.Value
+	head.Store(base)
+	git := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/repos/"+name+"/pulls/42" {
+			t.Errorf("unexpected Gitea request %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		jsonResponse(w, map[string]any{
+			"state": "open", "user": identity{1, "author"},
+			"head": map[string]any{"ref": "work", "sha": head.Load(), "repo": map[string]int{"id": 7}},
+		})
+	}))
+	defer git.Close()
+	path := filepath.Join(t.TempDir(), "state.json")
+	db, err := openStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.update(func(s *state) error {
+		s.Repositories[name] = repository{ID: 7, Name: name, DefaultBranch: "main"}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	c := &controller{db: db, git: gitea{git.URL, "fixture", git.Client()}, hookSecret: "fixture-hook",
+		workers: map[string]string{"reviewer": token, "author": "author-token"}, ui: http.NotFoundHandler(), requireCI: true}
+	relay := httptest.NewServer(c.routes())
+	defer relay.Close()
+	t.Setenv("REVIEW_PUBLIC_URL", relay.URL)
+	t.Setenv("REVIEW_HOST_ID", "reviewer")
+	t.Setenv("REVIEW_WORKER_TOKEN", token)
+	t.Setenv("CODEX_THREAD_ID", reviewerThread)
+	if err := run(t.Context(), []string{"bind", "--reviewer", "--repo", name, "--pr", "42"}); err != nil {
+		t.Fatal(err)
+	}
+	send := func(method, path, body, host string, status int) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		if host != "" {
+			req.Header.Set("X-Review-Host", host)
+			req.Header.Set("Authorization", "Bearer "+c.workers[host])
+		} else {
+			signature := hmac.New(sha256.New, []byte(c.hookSecret))
+			signature.Write([]byte(body))
+			req.Header.Set("X-Gitea-Signature", hex.EncodeToString(signature.Sum(nil)))
+			req.Header.Set("X-Gitea-Event-Type", "pull_request_sync")
+		}
+		w := httptest.NewRecorder()
+		c.routes().ServeHTTP(w, req)
+		if w.Code != status {
+			t.Fatalf("%s %s from %q returned %d, want %d: %s", method, path, host, w.Code, status, w.Body)
+		}
+		return w
+	}
+	c.reconcile(t.Context())
+	send("POST", "/worker/claim", "", "reviewer", 204)
+	payload := `{"action":"synchronized","number":42,"repository":{"id":7,"full_name":"example/project"},"sender":{"id":1},"commit_id":"` + base + `"}`
+	head.Store(first)
+	send("POST", "/webhooks/gitea", payload, "", 202)
+	c.reconcileQueued(t.Context())
+	send("POST", "/worker/bind", `{"Repository":"example/project","Number":42,"Thread":"`+authorThread+`"}`, "author", 204)
+	send("POST", "/webhooks/gitea", payload, "", 202)
+	c.reconcileQueued(t.Context())
+	send("POST", "/worker/claim", "", "author", 204)
+	claim := func(expected string) dispatch {
+		t.Helper()
+		w := send("POST", "/worker/claim", "", "reviewer", 200)
+		var task dispatch
+		if err := json.Unmarshal(w.Body.Bytes(), &task); err != nil || task.Binding.Thread != reviewerThread ||
+			task.Job.BaseSHA != expected || !validJobID(task.Job.ID) {
+			t.Fatalf("unexpected reviewer task: %+v, %v", task, err)
+		}
+		return task
+	}
+	task := claim(first)
+	checkCodexSkill(t, task, "gitea-review-loop")
+	endpoint := "/worker/jobs/" + task.Job.ID
+	send("GET", endpoint, "", "author", 404)
+	send("GET", endpoint, "", "reviewer", 200)
+	send("POST", endpoint+"/result", `{"Status":"updated","SHA":"`+first+`"}`, "reviewer", 400)
+
+	head.Store(second)
+	c.reconcile(t.Context())
+	send("GET", endpoint, "", "reviewer", 409)
+	send("POST", endpoint+"/result", `{"Status":"reviewed"}`, "reviewer", 409)
+	send("POST", endpoint+"/result", `{"Status":"stale"}`, "reviewer", 204)
+	fresh := claim(second)
+	finish := "/worker/jobs/" + fresh.Job.ID + "/result"
+	send("POST", finish, `{"Status":"reviewed"}`, "reviewer", 204)
+	send("POST", finish, `{"Status":"reviewed"}`, "reviewer", 204)
+	send("POST", "/worker/claim", "", "reviewer", 204)
+
+	restored, err := openStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state := restored.snapshot(); len(state.Bindings) != 2 || len(state.Jobs) != 2 || state.Jobs[fresh.Job.ID].Status != "reviewed" {
+		t.Fatalf("unexpected persisted review loop state: %+v", state)
+	}
+}
+
+func checkCodexSkill(t *testing.T, task dispatch, skill string) {
+	t.Helper()
+	relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		jsonResponse(w, task)
+	}))
+	defer relay.Close()
+	dir := t.TempDir()
+	codex := filepath.Join(dir, "codex")
+	args := filepath.Join(dir, "args")
+	t.Setenv("REVIEW_TEST_CODEX_ARGS", args)
+	if err := os.WriteFile(codex, []byte("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$REVIEW_TEST_CODEX_ARGS\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	worker := workerClient{base: relay.URL, token: "fixture-worker", client: relay.Client()}
+	if err := worker.dispatch(t.Context(), codex, ""); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(args)
+	if err != nil || !strings.Contains(string(data), "queue\n--thread\n"+task.Binding.Thread+"\n--resume") ||
+		!strings.Contains(string(data), "Use the "+skill+" skill.") {
+		t.Fatalf("wrong Codex dispatch: %s (%v)", data, err)
 	}
 }
 

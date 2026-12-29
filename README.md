@@ -1,8 +1,9 @@
 # Codex Review Loop
 
-Send Gitea review feedback back to the Codex session that opened the pull request. The dashboard connects repositories and sets reviewers. A small process on the Codex host wakes the original session, and a Skill guides the fix in the existing PR.
+Resume the right Codex session when an open Gitea PR changes or receives a review. The dashboard connects repositories and sets reviewers. Both loops can run on the same PR.
 
-**Supported flow:** bind an open same-repository PR → request review → receive a submitted Gitea review → wake the original session → push a tested change to the PR branch → request review again when CI is green.
+- **Gitea Review Loop** resumes the reviewer session after the controller sees a new commit on the ready PR. The session reviews that commit and rechecks earlier findings.
+- **Gitea Commit Loop** resumes the authoring session when someone else submits a review of the current PR head. It can address actionable feedback, push a tested revision to the same PR, and request re-review after CI.
 
 ## Install
 
@@ -16,7 +17,7 @@ cd ..
 go build -o codex-review-loop .
 ```
 
-Put the binary on the controller and Codex host PATH. Copy [the Skill](.agents/skills/gitea-review-loop/SKILL.md) into the target repository's `.agents/skills/gitea-review-loop/SKILL.md` or install it in the Codex user's skills directory. Start or resume the session with the Skill available.
+Put the binary on the controller and Codex host PATH. Copy [Gitea Review Loop](.agents/skills/gitea-review-loop/SKILL.md) and [Gitea Commit Loop](.agents/skills/gitea-commit-loop/SKILL.md) into the target repository or the Codex user's skills directory, keeping each skill in its own named directory. Start or resume each session with its skill available.
 
 ## Run the dashboard
 
@@ -61,13 +62,21 @@ codex-review-loop worker
 
 Keep the worker and Codex daemon running under the account that owns the session. For a separate daemon use `worker --remote unix:///path/to/socket`. The worker only connects out to the dashboard and the local or selected Codex daemon.
 
-From the original session, open a PR and use the Skill to register it:
+From the authoring session, open a PR and register it when automatic revisions are authorized:
 
 ```sh
 codex-review-loop bind --repo owner/repository --pr 42 --thread 01234567-0123-4123-8123-0123456789ab
 ```
 
-Omit `--thread` when `CODEX_THREAD_ID` is available. A draft gets its first review request when it becomes ready. Ask an assigned reviewer to submit a Gitea review using **Comment** or **Request changes**. The loop handles submitted review batches and their inline comments.
+From the reviewer session, register the same PR to continue reviewing later updates:
+
+```sh
+codex-review-loop bind --reviewer --repo owner/repository --pr 42
+```
+
+Omit `--thread` when `CODEX_THREAD_ID` identifies the current session. The reviewer binding starts tracking from the head Gitea returns at registration. Set any standing authorization to publish reviews in the reviewer session. The first review request for a draft waits until it is ready.
+
+The authoring session receives verified Gitea review batches submitted using **Comment**, **Request changes**, or **Approve**, including their inline comments. This includes reviewers who were not assigned in advance. Keep automatic revision sessions scoped to PRs where you are comfortable receiving feedback from anyone who has permission to submit a review. Reviews without actionable fixes produce no commit. A reviewer explicitly pinned by an administrator remains the author binding's sole reviewer.
 
 ### Continue a review submitted outside the loop
 
@@ -81,8 +90,8 @@ The controller verifies the submitted comment or request for changes against Git
 
 ## Operation
 
-- The controller validates the signed webhook and confirms the eligible reviewer, PR, commit, and review through the Gitea API. Jobs are keyed by the Gitea review ID and dispatched one at a time per session.
-- The signed `pull_request_sync` webhook schedules an immediate Gitea API check for the bound PR. The controller uses Gitea's current head, even when events arrive late or out of order. It waits for CI on that head before requesting re-review of recorded feedback. The 15-second poll still checks CI and recovers missed deliveries. Configure existing Review Loop webhooks to include both `pull_request_review` and `pull_request_sync`.
+- The controller validates the signed webhook and confirms the reviewer, PR, commit, and review through the Gitea API. Feedback jobs are deduplicated by the Gitea review ID. Each session receives one active job at a time.
+- The signed `pull_request_sync` webhook schedules an immediate Gitea API check for the bound PR. The reviewer session receives the latest head as soon as the change is observed. Gitea re-review requests and Feishu reminders for recorded feedback wait for CI. The 15-second poll checks CI and recovers missed push deliveries. Configure existing Review Loop webhooks to include both `pull_request_review` and `pull_request_sync`.
 - Jobs wait in durable storage while a worker is offline. A dispatched job stays visible until its original session reports a result. Inspect the worker log and resume the bound session if automatic resume fails. Dispatch is intentionally not retried automatically after an ambiguous handoff.
 - The worker queues job IDs and fixed instructions. Review content is fetched separately when the session reads the job. Keep the automation on repositories and reviewer accounts your team trusts, and keep the originating session's repository permissions scoped to the requested work.
 - Only non-default PR branches in the same repository are supported. A moved head supersedes pending feedback for that commit. Normal push semantics prevent overwriting newer remote commits. Repository approvals and merge permissions remain under Gitea.

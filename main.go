@@ -219,12 +219,13 @@ func clientCommand(ctx context.Context, args []string) error {
 	case "bind":
 		repo := flags.String("repo", "", "Gitea owner/repository")
 		number := flags.Int("pr", 0, "open pull request number")
-		thread := flags.String("thread", os.Getenv("CODEX_THREAD_ID"), "original Codex session UUID")
+		thread := flags.String("thread", os.Getenv("CODEX_THREAD_ID"), "Codex session UUID")
+		reviewer := flags.Bool("reviewer", false, "resume this reviewer session when the pull request head changes")
 		if err := flags.Parse(args[1:]); err != nil {
 			return err
 		}
 		client.Timeout += 5 * time.Second // Allow the controller to report a Gitea timeout.
-		return w.call(ctx, "POST", "bind", registerInput{*repo, *number, *thread}, nil)
+		return w.call(ctx, "POST", "bind", registerInput{Repository: *repo, Number: *number, Thread: *thread, Reviewer: *reviewer}, nil)
 	case "details":
 		id := flags.String("job", "", "review job ID")
 		if err := flags.Parse(args[1:]); err != nil {
@@ -242,7 +243,7 @@ func clientCommand(ctx context.Context, args []string) error {
 		return enc.Encode(data)
 	case "finish":
 		id := flags.String("job", "", "review job ID")
-		status := flags.String("status", "updated", "updated, stale or needs_attention")
+		status := flags.String("status", "updated", "updated, reviewed, stale or needs_attention")
 		sha := flags.String("sha", "", "new pull request head after a successful push")
 		if err := flags.Parse(args[1:]); err != nil {
 			return err
@@ -257,16 +258,7 @@ func clientCommand(ctx context.Context, args []string) error {
 }
 
 func validJobID(id string) bool {
-	parts := strings.Split(id, "-")
-	if len(parts) != 3 {
-		return false
-	}
-	for _, part := range parts {
-		if part == "" || strings.IndexFunc(part, func(r rune) bool { return r < '0' || r > '9' }) >= 0 {
-			return false
-		}
-	}
-	return true
+	return jobIDPattern.MatchString(id)
 }
 
 func (w workerClient) runWorker(ctx context.Context, executable, remote string) error {
@@ -296,7 +288,11 @@ func (w workerClient) dispatch(ctx context.Context, codex, remote string) error 
 	if !validJobID(next.Job.ID) || !threadID.MatchString(next.Binding.Thread) {
 		return errors.New("received an invalid job ID or Codex session UUID")
 	}
-	message := fmt.Sprintf("Gitea Review Loop job %s. Use the gitea-review-loop skill. Read review data with `codex-review-loop details --job %s` and report the result with `codex-review-loop finish --job %s`. Follow the original session's repository and authorization boundaries.", next.Job.ID, next.Job.ID, next.Job.ID)
+	skill := "gitea-commit-loop"
+	if next.Binding.ReviewHead != "" {
+		skill = "gitea-review-loop"
+	}
+	message := fmt.Sprintf("Gitea job %s. Use the %s skill. Read the task with `codex-review-loop details --job %s` and report the result with `codex-review-loop finish --job %s --status STATUS`. Follow the original session's repository and authorization boundaries.", next.Job.ID, skill, next.Job.ID, next.Job.ID)
 	args := []string{"queue", "--thread", next.Binding.Thread, "--resume", "--message", message}
 	if remote != "" {
 		args = append(args, "--remote", remote)
