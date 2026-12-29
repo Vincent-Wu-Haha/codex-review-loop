@@ -14,7 +14,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -174,83 +173,56 @@ func (n *feishuNotifier) groups(ctx context.Context) ([]feishuGroup, error) {
 }
 
 func (n *feishuNotifier) send(ctx context.Context, gitBase string, b binding, j job, repo repository) error {
+	id := gitBase + "/rereview/" + j.ID + "/" + j.NewSHA
 	if repo.FeishuChatID != "" && n.appID != "" {
-		_, err := n.sendReviewGroup(ctx, gitBase, b, repo, []string{j.Reviewer}, j.NewSHA, "Ready for re-review", "rereview/"+j.ID+"/"+j.NewSHA)
-		return err
+		return n.sendReviewGroup(ctx, gitBase, b, j, repo, id)
 	}
 	message := fmt.Sprintf("Review Loop · Ready for re-review\n%s#%d\nReviewer: %s\nCommit: %s\n%s/%s/pulls/%d",
 		b.Repository, b.Number, j.Reviewer, j.NewSHA, gitBase, b.Repository, b.Number)
 	text := map[string]string{"text": message}
 	if recipient := n.recipients[strings.ToLower(j.Reviewer)]; recipient != "" {
-		_, err := n.sendAppMessage(ctx, recipient, "open_id", "text", text, gitBase+"/rereview/"+j.ID+"/"+j.NewSHA)
-		return err
+		return n.sendAppMessage(ctx, recipient, "open_id", "text", text, id)
 	}
 	return n.sendCustomWebhook(ctx, text)
 }
 
-func (n *feishuNotifier) sendInitialReview(ctx context.Context, gitBase string, b binding, repo repository, sha string) (feishuDelivery, error) {
-	if repo.FeishuChatID != "" && n.appID != "" {
-		ordered := slices.Clone(b.Reviewers)
-		slices.Sort(ordered)
-		id := fmt.Sprintf("initial/%s/%d/%s/%s", b.Repository, b.Number, repo.FeishuChatID, strings.Join(ordered, ","))
-		return n.sendReviewGroup(ctx, gitBase, b, repo, b.Reviewers, sha, "Ready for review", id)
+func (n *feishuNotifier) sendReviewGroup(ctx context.Context, gitBase string, b binding, j job, repo repository, id string) error {
+	openID := n.recipients[strings.ToLower(j.Reviewer)]
+	for member, linked := range repo.ReviewerLinks {
+		if strings.EqualFold(linked, j.Reviewer) {
+			openID = member
+			break
+		}
 	}
-	message := fmt.Sprintf("Review Loop · Ready for review\n%s#%d\nReviewers: %s\n%s/%s/pulls/%d",
-		b.Repository, b.Number, strings.Join(b.Reviewers, ", "), gitBase, b.Repository, b.Number)
-	return feishuDelivery{}, n.sendCustomWebhook(ctx, map[string]string{"text": message})
-}
-
-func (n *feishuNotifier) sendReviewGroup(ctx context.Context, gitBase string, b binding, repo repository, reviewers []string, sha, title, id string) (feishuDelivery, error) {
-	people := []map[string]string{{"tag": "text", "text": "Reviewers: "}}
-	for index, login := range reviewers {
-		if index > 0 {
-			people = append(people, map[string]string{"tag": "text", "text": ", "})
-		}
-		openID := n.recipients[strings.ToLower(login)]
-		for member, linked := range repo.ReviewerLinks {
-			if strings.EqualFold(linked, login) {
-				openID = member
-				break
-			}
-		}
-		if strings.HasPrefix(openID, "ou_") && userName.MatchString(openID) {
-			people = append(people, map[string]string{"tag": "at", "user_id": openID})
-		} else {
-			people = append(people, map[string]string{"tag": "text", "text": login})
-		}
+	reviewer := map[string]string{"tag": "text", "text": j.Reviewer}
+	if strings.HasPrefix(openID, "ou_") && userName.MatchString(openID) {
+		reviewer = map[string]string{"tag": "at", "user_id": openID}
 	}
 	link := fmt.Sprintf("%s/%s/pulls/%d", gitBase, b.Repository, b.Number)
 	content := map[string]any{"zh_cn": map[string]any{
-		"title": "Review Loop · " + title,
+		"title": "Review Loop · Ready for re-review",
 		"content": [][]map[string]string{
-			people,
+			{{"tag": "text", "text": "Reviewers: "}, reviewer},
 			{{"tag": "a", "href": link, "text": fmt.Sprintf("%s#%d", b.Repository, b.Number)}},
-			{{"tag": "text", "text": "Commit: " + sha}},
+			{{"tag": "text", "text": "Commit: " + j.NewSHA}},
 		},
 	}}
-	return n.sendAppMessage(ctx, repo.FeishuChatID, "chat_id", "post", content, gitBase+"/"+id)
+	return n.sendAppMessage(ctx, repo.FeishuChatID, "chat_id", "post", content, id)
 }
 
-func (n *feishuNotifier) sendAppMessage(ctx context.Context, recipient, receiveType, messageType string, payload any, id string) (feishuDelivery, error) {
+func (n *feishuNotifier) sendAppMessage(ctx context.Context, recipient, receiveType, messageType string, payload any, id string) error {
 	token, err := n.appToken(ctx)
 	if err != nil {
-		return feishuDelivery{}, err
+		return err
 	}
 	content, err := json.Marshal(payload)
 	if err != nil {
-		return feishuDelivery{}, err
+		return err
 	}
 	key := sha256.Sum256([]byte(id))
-	var receipt struct {
-		Data struct {
-			MessageID string            `json:"message_id"`
-			Mentions  []json.RawMessage `json:"mentions"`
-		} `json:"data"`
-	}
-	err = n.call(ctx, http.MethodPost, n.apiBase+"/im/v1/messages?receive_id_type="+receiveType, token, map[string]string{
+	return n.call(ctx, http.MethodPost, n.apiBase+"/im/v1/messages?receive_id_type="+receiveType, token, map[string]string{
 		"receive_id": recipient, "msg_type": messageType, "content": string(content), "uuid": hex.EncodeToString(key[:16]),
-	}, &receipt)
-	return feishuDelivery{MessageID: receipt.Data.MessageID, Mentions: len(receipt.Data.Mentions)}, err
+	}, nil)
 }
 
 func (n *feishuNotifier) sendCustomWebhook(ctx context.Context, text map[string]string) error {

@@ -123,8 +123,8 @@ func (c *controller) trackReview(w http.ResponseWriter, r *http.Request) {
 		if current.ReviewerOverride != "" {
 			return errors.New("the binding already has a tracked external review")
 		}
-		if (!current.Requested && len(current.Reviewers) > 0) || current.InitialNotice.Status == "sending" {
-			return errors.New("initial reviewer assignment or notification is in progress")
+		if !current.Requested && len(current.Reviewers) > 0 {
+			return errors.New("initial reviewer assignment is in progress")
 		}
 		for _, j := range s.Jobs {
 			if j.Binding == key && (j.Status == "queued" || j.Status == "dispatched" || j.Status == "waiting_for_ci" ||

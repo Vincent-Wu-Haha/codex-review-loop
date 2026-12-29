@@ -19,12 +19,6 @@ type repository struct {
 	ReviewerLinks  map[string]string
 }
 
-type feishuDelivery struct {
-	Status    string
-	MessageID string
-	Mentions  int
-}
-
 type binding struct {
 	Repository       string
 	Number           int
@@ -35,7 +29,6 @@ type binding struct {
 	Reviewers        []string
 	ReviewerOverride string
 	Requested        bool
-	InitialNotice    feishuDelivery
 	Closed           bool
 }
 
