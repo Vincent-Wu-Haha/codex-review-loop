@@ -59,6 +59,10 @@ func serve(ctx context.Context, args []string) error {
 	if err != nil {
 		return fmt.Errorf("REVIEW_GITEA_URL: %w", err)
 	}
+	giteaClient, err := giteaHTTPClient(giteaBase, os.Getenv("REVIEW_GITEA_ADDRESS"))
+	if err != nil {
+		return err
+	}
 	publicBase, err := parseBase(os.Getenv("REVIEW_PUBLIC_URL"))
 	if err != nil {
 		return fmt.Errorf("REVIEW_PUBLIC_URL: %w", err)
@@ -112,23 +116,12 @@ func serve(ctx context.Context, args []string) error {
 	c := &controller{
 		pilotRepository: pilot, secureAdmin: os.Getenv("REVIEW_SECURE_ADMIN") == "1",
 		feishu: feishu,
-		db:     db, git: gitea{giteaBase, os.Getenv("REVIEW_GITEA_TOKEN"), httpClient()},
+		db:     db, git: gitea{giteaBase, os.Getenv("REVIEW_GITEA_TOKEN"), giteaClient},
 		webhookURL: hookURL, adminPassword: used[0], hookSecret: used[1],
 		workers: workers, defaultReviewers: defaults, requireCI: os.Getenv("REVIEW_SKIP_CI") != "1",
-		ui: http.FileServer(http.Dir(*webDir)),
+		ui: http.FileServer(http.Dir(*webDir)), reconcileWake: make(chan struct{}, 1),
 	}
-	go func() {
-		ticker := time.NewTicker(15 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ticker.C:
-				c.reconcile(ctx)
-			case <-ctx.Done():
-				return
-			}
-		}
-	}()
+	go c.runReconciler(ctx, 15*time.Second)
 	handler := c.routes()
 	httpServer := newHTTPServer(*listen, handler)
 	servers := []*http.Server{httpServer}
@@ -230,6 +223,7 @@ func clientCommand(ctx context.Context, args []string) error {
 		if err := flags.Parse(args[1:]); err != nil {
 			return err
 		}
+		client.Timeout += 5 * time.Second // Allow the controller to report a Gitea timeout.
 		return w.call(ctx, "POST", "bind", registerInput{*repo, *number, *thread}, nil)
 	case "details":
 		id := flags.String("job", "", "review job ID")

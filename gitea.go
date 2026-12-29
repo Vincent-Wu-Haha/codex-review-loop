@@ -6,7 +6,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -58,6 +62,38 @@ func httpClient() *http.Client {
 			return http.ErrUseLastResponse
 		},
 	}
+}
+
+func giteaHTTPClient(base, address string) (*http.Client, error) {
+	client := httpClient()
+	if address == "" {
+		return client, nil
+	}
+	ip, err := netip.ParseAddr(address)
+	if err != nil || ip.Zone() != "" {
+		return nil, fmt.Errorf("REVIEW_GITEA_ADDRESS must be an IP address")
+	}
+	u, err := url.Parse(base)
+	if err != nil || u.Scheme != "https" {
+		return nil, fmt.Errorf("REVIEW_GITEA_ADDRESS requires an HTTPS Gitea URL")
+	}
+	port := u.Port()
+	if port == "" {
+		port = "443"
+	}
+	origin := net.JoinHostPort(u.Hostname(), port)
+	target := net.JoinHostPort(ip.String(), port)
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	dial := transport.DialContext
+	transport.Proxy = nil
+	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		if !strings.EqualFold(address, origin) {
+			return nil, fmt.Errorf("unexpected Gitea origin %q", address)
+		}
+		return dial(ctx, network, target)
+	}
+	client.Transport = transport
+	return client, nil
 }
 
 func request(ctx context.Context, client *http.Client, method, target, authorization string, input, output any) error {
@@ -116,23 +152,32 @@ func (g gitea) requestReview(ctx context.Context, b binding, users []string) err
 
 func (g gitea) enableHook(ctx context.Context, repo, target, secret string) error {
 	var hooks []struct {
-		ID     int64
-		Config map[string]string
+		ID           int64
+		Config       map[string]string
+		Events       []string
+		BranchFilter string `json:"branch_filter"`
 	}
 	if err := g.call(ctx, "GET", repo+"/hooks?limit=50", nil, &hooks); err != nil {
 		return err
 	}
 	settings := struct {
-		Type   string            `json:"type"`
-		Active bool              `json:"active"`
-		Config map[string]string `json:"config"`
-		Events []string          `json:"events"`
+		Type         string            `json:"type"`
+		Active       bool              `json:"active"`
+		Config       map[string]string `json:"config"`
+		Events       []string          `json:"events"`
+		BranchFilter string            `json:"branch_filter,omitempty"`
 	}{
-		Type: "gitea", Active: true, Events: []string{"pull_request_review"},
+		Type: "gitea", Active: true, Events: []string{"pull_request_review", "pull_request_sync"},
 		Config: map[string]string{"url": target, "content_type": "json", "secret": secret},
 	}
 	for _, hook := range hooks {
 		if hook.Config["url"] == target {
+			for _, event := range hook.Events {
+				if !slices.Contains(settings.Events, event) {
+					settings.Events = append(settings.Events, event)
+				}
+			}
+			settings.BranchFilter = hook.BranchFilter
 			return g.call(ctx, "PATCH", fmt.Sprintf("%s/hooks/%d", repo, hook.ID), settings, nil)
 		}
 	}

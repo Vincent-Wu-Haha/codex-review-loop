@@ -43,6 +43,9 @@ type controller struct {
 	ui               http.Handler
 	feishu           *feishuNotifier
 	repositoryWrites sync.Mutex
+	reconcileMu      sync.Mutex
+	reconcilePending map[string]struct{}
+	reconcileWake    chan struct{}
 }
 
 type registerInput struct {
@@ -74,6 +77,7 @@ func (c *controller) routes() http.Handler {
 	mux.Handle("GET /admin/reviewer-options", c.admin(http.HandlerFunc(c.reviewerOptions)))
 	mux.Handle("POST /admin/settings", c.admin(http.HandlerFunc(c.saveSettings)))
 	mux.Handle("POST /admin/repositories", c.admin(http.HandlerFunc(c.addRepo)))
+	mux.Handle("POST /admin/track-review", c.admin(http.HandlerFunc(c.trackReview)))
 	mux.HandleFunc("POST /webhooks/gitea", c.webhook)
 	mux.HandleFunc("POST /worker/bind", c.bind)
 	mux.HandleFunc("POST /worker/claim", c.claim)
@@ -141,6 +145,10 @@ func readJSON(w http.ResponseWriter, r *http.Request, value any) bool {
 
 func bindingKey(repo string, number int) string {
 	return fmt.Sprintf("%s#%d", repo, number)
+}
+
+func reviewJobID(repoID int64, number int, reviewID int64) string {
+	return fmt.Sprintf("%d-%d-%d", repoID, number, reviewID)
 }
 
 func (c *controller) view(w http.ResponseWriter, _ *http.Request) {
@@ -276,7 +284,7 @@ func (c *controller) addRepo(w http.ResponseWriter, r *http.Request) {
 		changedReviewers := !slices.Equal(previous.Reviewers, users)
 		if changedReviewers || previous.FeishuChatID != input.FeishuChatID {
 			for key, b := range s.Bindings {
-				if b.Repository == name && !b.Closed {
+				if b.Repository == name && !b.Closed && b.ReviewerOverride == "" {
 					b.InitialNotice = feishuDelivery{}
 					if changedReviewers {
 						b.Reviewers = nil
@@ -318,6 +326,7 @@ func (c *controller) bind(w http.ResponseWriter, r *http.Request) {
 	b := binding{Repository: name, Number: input.Number, Host: host, Thread: input.Thread}
 	pr, err := c.gitea().pull(r.Context(), b)
 	if err != nil {
+		log.Printf("verify binding for %s: %v", bindingKey(name, input.Number), err)
 		http.Error(w, "unable to verify pull request", http.StatusBadGateway)
 		return
 	}
@@ -366,7 +375,8 @@ func (c *controller) webhook(w http.ResponseWriter, r *http.Request) {
 		"pull_request_review_rejected": "REQUEST_CHANGES",
 		"pull_request_rejected":        "REQUEST_CHANGES",
 	}[event]
-	if expected == "" {
+	syncEvent := event == "pull_request_sync" || event == "pull_request"
+	if expected == "" && !syncEvent {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
@@ -385,16 +395,29 @@ func (c *controller) webhook(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid webhook payload", http.StatusBadRequest)
 		return
 	}
-	if payload.Action != "reviewed" || payload.Number < 1 || payload.Sender.ID <= 0 {
+	if payload.Number < 1 || payload.Sender.ID <= 0 {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	name := strings.ToLower(payload.Repository.FullName)
 	key := bindingKey(name, payload.Number)
 	snapshot := c.db.snapshot()
-	repo := snapshot.Repositories[name]
+	repo, enrolled := snapshot.Repositories[name]
 	b, found := snapshot.Bindings[key]
-	if !found || b.Closed || repo.ID != payload.Repository.ID || !loginIn(b.Reviewers, payload.Sender.Login) {
+	if !enrolled || !found || b.Closed || repo.ID != payload.Repository.ID {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if syncEvent {
+		if payload.Action != "synchronized" {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		c.enqueueReconcile(key)
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+	if payload.Action != "reviewed" || !loginIn(b.Reviewers, payload.Sender.Login) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
@@ -414,12 +437,16 @@ func (c *controller) webhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	err = c.db.update(func(s *state) error {
+		current, exists := s.Bindings[key]
+		if !exists || current.Closed || current.Branch != b.Branch || !loginIn(current.Reviewers, payload.Sender.Login) {
+			return errEmpty
+		}
 		for _, rev := range reviews {
 			if rev.ID <= 0 || rev.Dismissed || rev.User.ID != payload.Sender.ID ||
 				rev.State != expected || rev.CommitID != pr.Head.SHA || rev.Body != payload.Review.Content {
 				continue
 			}
-			id := fmt.Sprintf("%d-%d-%d", repo.ID, b.Number, rev.ID)
+			id := reviewJobID(repo.ID, b.Number, rev.ID)
 			if _, exists := s.Jobs[id]; !exists {
 				s.Jobs[id] = job{
 					ID: id, Binding: key, ReviewID: rev.ID, Reviewer: rev.User.Login,
@@ -429,6 +456,10 @@ func (c *controller) webhook(w http.ResponseWriter, r *http.Request) {
 		}
 		return nil
 	})
+	if errors.Is(err, errEmpty) {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	if err != nil {
 		http.Error(w, "unable to persist review", http.StatusInternalServerError)
 		return
@@ -553,6 +584,10 @@ func (c *controller) result(w http.ResponseWriter, r *http.Request) {
 	}
 	err := c.db.update(func(s *state) error {
 		current := s.Jobs[j.ID]
+		if input.Status == "updated" && current.NewSHA == input.SHA &&
+			(current.Status == "waiting_for_ci" || current.Status == "review_requested") {
+			return errEmpty
+		}
 		if current.Status != "dispatched" {
 			return errors.New("job no longer accepts a result")
 		}
@@ -564,7 +599,7 @@ func (c *controller) result(w http.ResponseWriter, r *http.Request) {
 		s.Jobs[j.ID] = current
 		return nil
 	})
-	if err != nil {
+	if err != nil && !errors.Is(err, errEmpty) {
 		http.Error(w, err.Error(), http.StatusConflict)
 		return
 	}
@@ -580,45 +615,148 @@ func parseBase(value string) (string, error) {
 	return strings.TrimRight(u.String(), "/"), nil
 }
 
+func (c *controller) enqueueReconcile(key string) {
+	c.reconcileMu.Lock()
+	if c.reconcilePending == nil {
+		c.reconcilePending = make(map[string]struct{})
+	}
+	c.reconcilePending[key] = struct{}{}
+	c.reconcileMu.Unlock()
+	select {
+	case c.reconcileWake <- struct{}{}:
+	default:
+	}
+}
+
+func (c *controller) reconcileQueued(ctx context.Context) {
+	c.reconcileMu.Lock()
+	pending := c.reconcilePending
+	c.reconcilePending = nil
+	c.reconcileMu.Unlock()
+	for key := range pending {
+		if ctx.Err() != nil {
+			return
+		}
+		log.Printf("inspect %s after pull_request_sync", key)
+		c.reconcileBinding(ctx, key)
+	}
+}
+
+func (c *controller) runReconciler(ctx context.Context, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-c.reconcileWake:
+			c.reconcileQueued(ctx)
+		case <-ticker.C:
+			c.reconcile(ctx)
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
 func (c *controller) reconcile(ctx context.Context) {
+	for key := range c.db.snapshot().Bindings {
+		if ctx.Err() != nil {
+			return
+		}
+		// Service pending push events between repository API calls in a polling pass.
+		c.reconcileQueued(ctx)
+		c.reconcileBinding(ctx, key)
+	}
+}
+
+func (c *controller) reconcileBinding(ctx context.Context, key string) {
 	snapshot := c.db.snapshot()
-	for key, b := range snapshot.Bindings {
-		if b.Closed {
+	b, ok := snapshot.Bindings[key]
+	if !ok || b.Closed {
+		return
+	}
+	pr, err := c.gitea().pull(ctx, b)
+	if err != nil {
+		log.Printf("inspect %s: %v", key, err)
+		return
+	}
+	repo := snapshot.Repositories[b.Repository]
+	if !validPull(pr, repo, b.Branch) {
+		c.closeBinding(key)
+		return
+	}
+	if pr.Draft {
+		return
+	}
+	if !b.Requested {
+		c.assign(ctx, key, b, pr, repo)
+	} else {
+		c.notifyInitialReview(ctx, key, b, repo, pr.Head.SHA)
+	}
+	for _, j := range snapshot.Jobs {
+		if j.Binding != key || b.ReviewerOverride != "" && !strings.EqualFold(j.Reviewer, b.ReviewerOverride) {
 			continue
 		}
-		pr, err := c.gitea().pull(ctx, b)
-		if err != nil {
-			log.Printf("inspect %s: %v", key, err)
-			continue
+		j = c.observeReviewHead(j, pr.Head.SHA)
+		if j.Status == "waiting_for_ci" {
+			c.rereview(ctx, b, j)
 		}
-		if !validPull(pr, snapshot.Repositories[b.Repository], b.Branch) {
-			c.closeBinding(key)
-			continue
-		}
-		if pr.Draft {
-			continue
-		}
-		if !b.Requested {
-			c.assign(ctx, key, b, pr, snapshot.Repositories[b.Repository])
-		} else {
-			c.notifyInitialReview(ctx, key, b, snapshot.Repositories[b.Repository], pr.Head.SHA)
-		}
-		for _, j := range snapshot.Jobs {
-			if j.Binding != key {
-				continue
-			}
-			if j.Status == "waiting_for_ci" {
-				c.rereview(ctx, b, pr, j)
-			}
-			if j.Status == "review_requested" && j.FeishuStatus == "pending" {
-				if pr.Head.SHA != j.NewSHA {
-					c.setFeishuStatus(j.ID, "pending", "superseded")
-				} else {
-					c.notifyReviewer(ctx, b, j)
-				}
+		if j.Status == "review_requested" && j.FeishuStatus == "pending" {
+			if pr.Head.SHA != j.NewSHA {
+				c.setFeishuStatus(j.ID, "pending", "superseded")
+			} else {
+				c.notifyReviewer(ctx, b, j)
 			}
 		}
 	}
+}
+
+// A push from the author or a maintainer can supersede feedback before a worker reports a result.
+func (c *controller) observeReviewHead(j job, head string) job {
+	switch j.Status {
+	case "queued", "dispatched", "awaiting_update", "needs_attention", "stale":
+		if head == j.BaseSHA || j.NewSHA != "" {
+			return j
+		}
+	case "waiting_for_ci":
+		if head == j.NewSHA {
+			return j
+		}
+	default:
+		return j
+	}
+	updated := j
+	err := c.db.update(func(s *state) error {
+		current := s.Bindings[j.Binding]
+		if s.Jobs[j.ID] != j || current.Closed ||
+			current.ReviewerOverride != "" && !strings.EqualFold(j.Reviewer, current.ReviewerOverride) {
+			return errEmpty
+		}
+		updated.Status = "waiting_for_ci"
+		updated.NewSHA = head
+		if head == j.BaseSHA {
+			updated.Status = "stale"
+		}
+		for _, other := range s.Jobs {
+			if other.ID == j.ID || other.Binding != j.Binding || !strings.EqualFold(other.Reviewer, j.Reviewer) {
+				continue
+			}
+			if other.BaseSHA == head || (other.NewSHA == head &&
+				(other.Status == "waiting_for_ci" || other.Status == "review_requested")) ||
+				other.CreatedAt.After(j.CreatedAt) || (other.CreatedAt.Equal(j.CreatedAt) && other.ReviewID > j.ReviewID) {
+				updated.Status = "stale"
+				break
+			}
+		}
+		s.Jobs[j.ID] = updated
+		return nil
+	})
+	if err != nil {
+		if !errors.Is(err, errEmpty) {
+			log.Printf("persist observed head for %s: %v", j.ID, err)
+		}
+		return job{}
+	}
+	return updated
 }
 
 func (c *controller) closeBinding(key string) {
@@ -627,7 +765,7 @@ func (c *controller) closeBinding(key string) {
 		b.Closed = true
 		s.Bindings[key] = b
 		for id, j := range s.Jobs {
-			if j.Binding == key && (j.Status == "queued" || j.Status == "waiting_for_ci" || j.Status == "dispatched") {
+			if j.Binding == key && (j.Status == "queued" || j.Status == "waiting_for_ci" || j.Status == "dispatched" || j.Status == "awaiting_update") {
 				j.Status = "stale"
 				s.Jobs[id] = j
 			}
@@ -656,11 +794,16 @@ func (c *controller) assign(ctx context.Context, key string, b binding, pr pullR
 	// Save eligible reviewers before sending the request, so early feedback can be accepted.
 	if err := c.db.update(func(s *state) error {
 		current := s.Bindings[key]
+		if current.Closed || current.ReviewerOverride != "" {
+			return errEmpty
+		}
 		current.Reviewers = users
 		s.Bindings[key] = current
 		return nil
 	}); err != nil {
-		log.Printf("persist reviewers for %s: %v", key, err)
+		if !errors.Is(err, errEmpty) {
+			log.Printf("persist reviewers for %s: %v", key, err)
+		}
 		return
 	}
 	needed := slices.DeleteFunc(slices.Clone(users), func(login string) bool {
@@ -682,13 +825,13 @@ func (c *controller) assign(ctx context.Context, key string, b binding, pr pullR
 
 func (c *controller) notifyInitialReview(ctx context.Context, key string, b binding, repo repository, sha string) {
 	notifier := c.notifier()
-	if b.InitialNotice.Status != "" || len(b.Reviewers) == 0 || notifier == nil ||
+	if b.ReviewerOverride != "" || b.InitialNotice.Status != "" || len(b.Reviewers) == 0 || notifier == nil ||
 		!(notifier.hookURL != "" || (notifier.appID != "" && repo.FeishuChatID != "")) {
 		return
 	}
 	if err := c.db.update(func(s *state) error {
 		current := s.Bindings[key]
-		if current.Closed || !current.Requested || current.InitialNotice.Status != "" ||
+		if current.Closed || current.ReviewerOverride != "" || !current.Requested || current.InitialNotice.Status != "" ||
 			!slices.Equal(current.Reviewers, b.Reviewers) || s.Repositories[b.Repository].FeishuChatID != repo.FeishuChatID {
 			return errors.New("initial review notification state changed")
 		}
@@ -717,11 +860,7 @@ func (c *controller) notifyInitialReview(ctx context.Context, key string, b bind
 	}
 }
 
-func (c *controller) rereview(ctx context.Context, b binding, pr pullRequest, j job) {
-	if pr.Head.SHA != j.NewSHA {
-		c.finishJob(j.ID, "stale")
-		return
-	}
+func (c *controller) rereview(ctx context.Context, b binding, j job) {
 	if c.requireCI {
 		var combined struct{ State string }
 		if err := c.gitea().call(ctx, "GET", b.Repository+"/commits/"+j.NewSHA+"/status", nil, &combined); err != nil {
@@ -732,14 +871,29 @@ func (c *controller) rereview(ctx context.Context, b binding, pr pullRequest, j 
 			return
 		}
 	}
-	alreadyRequested := slices.ContainsFunc(pr.RequestedReviewers, func(u identity) bool {
-		return strings.EqualFold(j.Reviewer, u.Login)
-	})
-	if !alreadyRequested {
-		if err := c.gitea().requestReview(ctx, b, []string{j.Reviewer}); err != nil {
-			log.Printf("request re-review for %s: %v", j.ID, err)
+	pr, err := c.gitea().pull(ctx, b)
+	if err != nil {
+		log.Printf("verify re-review head for %s: %v", j.ID, err)
+		return
+	}
+	snapshot := c.db.snapshot()
+	current := snapshot.Bindings[j.Binding]
+	if snapshot.Jobs[j.ID] != j || current.Closed ||
+		current.ReviewerOverride != "" && !strings.EqualFold(j.Reviewer, current.ReviewerOverride) ||
+		pr.Head.SHA != j.NewSHA || pr.Draft ||
+		!validPull(pr, snapshot.Repositories[b.Repository], b.Branch) {
+		return
+	}
+	for _, other := range snapshot.Jobs {
+		if other.ID != j.ID && other.Binding == j.Binding && other.BaseSHA == j.NewSHA && strings.EqualFold(other.Reviewer, j.Reviewer) {
+			c.finishJob(j.ID, "stale")
 			return
 		}
+	}
+	// Gitea's PR summary can list past reviewers. The request API deduplicates an active request.
+	if err := c.gitea().requestReview(ctx, b, []string{j.Reviewer}); err != nil {
+		log.Printf("request re-review for %s: %v", j.ID, err)
+		return
 	}
 	c.finishJob(j.ID, "review_requested")
 }
