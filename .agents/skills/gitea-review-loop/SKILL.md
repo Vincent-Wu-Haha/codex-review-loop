@@ -19,4 +19,6 @@ Read the current PR HEAD and any previous review. Review new commits and recheck
 
 When the user asks to continue reviewing future pushes, run `codex-review-loop bind --reviewer --repo OWNER/REPO --pr NUMBER` from the reviewer session. Supply `--thread UUID` if `CODEX_THREAD_ID` is unavailable or belongs to a different session. Ask for the exact reviewer session ID if needed. The controller records the current HEAD as the baseline and queues a review when it observes a new HEAD on the ready PR.
 
+If binding fails, add `--check` to the same command to diagnose the PR and session without saving. Keep `--reviewer` even if the controller rejects the request. Omitting it binds the author.
+
 For the separate maintainer workflow that requests re-review in Gitea after CI for a review already submitted outside the loop, see the README section on tracking an external review.

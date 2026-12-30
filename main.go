@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -220,12 +221,31 @@ func clientCommand(ctx context.Context, args []string) error {
 		repo := flags.String("repo", "", "Gitea owner/repository")
 		number := flags.Int("pr", 0, "open pull request number")
 		thread := flags.String("thread", os.Getenv("CODEX_THREAD_ID"), "Codex session UUID")
+		check := flags.Bool("check", false, "verify binding prerequisites without saving")
 		reviewer := flags.Bool("reviewer", false, "resume this reviewer session when the pull request head changes")
 		if err := flags.Parse(args[1:]); err != nil {
 			return err
 		}
+		if flags.NArg() != 0 || strings.TrimSpace(*repo) == "" || *number < 1 {
+			return errors.New("bind requires --repo OWNER/REPO and a positive --pr NUMBER")
+		}
+		if !threadID.MatchString(*thread) {
+			return errors.New("set CODEX_THREAD_ID or pass --thread with the original Codex session UUID")
+		}
 		client.Timeout += 5 * time.Second // Allow the controller to report a Gitea timeout.
-		return w.call(ctx, "POST", "bind", registerInput{Repository: *repo, Number: *number, Thread: *thread, Reviewer: *reviewer}, nil)
+		endpoint, action, role := "bind", "Bound", "author"
+		if *reviewer {
+			role = "reviewer"
+		}
+		if *check {
+			endpoint, action = "bind/check", "Checked (no changes)"
+		}
+		input := registerInput{Repository: *repo, Number: *number, Thread: *thread, Reviewer: *reviewer}
+		if err := w.call(ctx, "POST", endpoint, input, nil); err != nil {
+			return err
+		}
+		fmt.Printf("%s %s session %s for %s#%d\n", action, role, *thread, *repo, *number)
+		return nil
 	case "details":
 		id := flags.String("job", "", "review job ID")
 		if err := flags.Parse(args[1:]); err != nil {
@@ -255,6 +275,23 @@ func clientCommand(ctx context.Context, args []string) error {
 	default:
 		return errors.New("unsupported worker command")
 	}
+}
+
+// Recognize known controller responses without printing arbitrary proxy or upstream bodies.
+func (input registerInput) bindError(status error, resp *http.Response) error {
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
+	switch strings.TrimSpace(string(body)) {
+	case "invalid request":
+		if input.Reviewer {
+			return fmt.Errorf("%w: reviewer binding rejected, upgrade the controller to support --reviewer", status)
+		}
+	case "an enabled repository, PR number and Codex session UUID are required":
+		return fmt.Errorf("%w: check that %s is enabled on the controller", status, input.Repository)
+	case bindConflict, "an open pull request from a non-default branch in the same repository is required",
+		"unable to verify pull request", "worker authentication required", "use the HTTPS controller or an SSH tunnel":
+		return fmt.Errorf("%w: %s", status, strings.TrimSpace(string(body)))
+	}
+	return status
 }
 
 func validJobID(id string) bool {

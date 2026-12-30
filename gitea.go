@@ -144,7 +144,11 @@ func request(ctx context.Context, client *http.Client, method, target, authoriza
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return &responseError{Method: method, Path: req.URL.Path, Status: resp.StatusCode}
+		status := &responseError{Method: method, Path: req.URL.Path, Status: resp.StatusCode}
+		if input, ok := input.(registerInput); ok {
+			return input.bindError(status, resp)
+		}
+		return status
 	}
 	if output == nil || resp.StatusCode == http.StatusNoContent {
 		return nil

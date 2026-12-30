@@ -5,6 +5,8 @@ description: Bind a Gitea PR to its authoring Codex session and submit tested re
 
 When the user authorizes automatic revisions for a PR they are authoring, run `codex-review-loop bind --repo OWNER/REPO --pr NUMBER` from its authoring session. Use `--thread UUID` if `CODEX_THREAD_ID` is unavailable or identifies a different session. Ask for the exact authoring session ID if needed.
 
+If binding fails, add `--check` to the same command to verify prerequisites without saving. Report the error and keep the original authoring session.
+
 The binding can receive submitted Gitea reviews and new conversation comments from eligible reviewers on the PR. Merge is a separate action in Gitea.
 
 ## Handle a dispatched job

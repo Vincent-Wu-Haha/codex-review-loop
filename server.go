@@ -83,7 +83,8 @@ func (c *controller) routes() http.Handler {
 	mux.Handle("POST /admin/repositories", c.admin(http.HandlerFunc(c.addRepo)))
 	mux.Handle("POST /admin/track-review", c.admin(http.HandlerFunc(c.trackReview)))
 	mux.HandleFunc("POST /webhooks/gitea", c.webhook)
-	mux.HandleFunc("POST /worker/bind", c.bind)
+	mux.HandleFunc("POST /worker/bind", func(w http.ResponseWriter, r *http.Request) { c.bind(w, r, false) })
+	mux.HandleFunc("POST /worker/bind/check", func(w http.ResponseWriter, r *http.Request) { c.bind(w, r, true) })
 	mux.HandleFunc("POST /worker/claim", c.claim)
 	mux.HandleFunc("GET /worker/jobs/{id}", c.details)
 	mux.HandleFunc("POST /worker/jobs/{id}/result", c.result)
@@ -152,6 +153,7 @@ func bindingKey(repo string, number int) string {
 }
 
 const reviewerBindingSuffix = "/reviewer"
+const bindConflict = "pull request is already bound to another session or branch"
 
 func reviewJobID(repoID int64, number int, reviewID int64) string {
 	return fmt.Sprintf("%d-%d-%d", repoID, number, reviewID)
@@ -315,7 +317,7 @@ func validPull(pr pullRequest, repo repository, branch string) bool {
 		(branch == "" || pr.Head.Ref == branch) && commitID.MatchString(pr.Head.SHA)
 }
 
-func (c *controller) bind(w http.ResponseWriter, r *http.Request) {
+func (c *controller) bind(w http.ResponseWriter, r *http.Request, checkOnly bool) {
 	host, ok := c.authenticate(w, r)
 	if !ok {
 		return
@@ -347,10 +349,28 @@ func (c *controller) bind(w http.ResponseWriter, r *http.Request) {
 		key += reviewerBindingSuffix
 		b.ReviewHead = pr.Head.SHA
 	}
+	conflicts := func(s state) bool {
+		existing, found := s.Bindings[key]
+		return found && (existing.Host != host || !strings.EqualFold(existing.Thread, b.Thread) || existing.Branch != b.Branch)
+	}
+	if checkOnly {
+		if conflicts(c.db.snapshot()) {
+			http.Error(w, bindConflict, http.StatusConflict)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	if err := c.db.update(func(s *state) error {
+		if conflicts(*s) {
+			return errors.New(bindConflict)
+		}
 		if existing, found := s.Bindings[key]; found {
-			if existing.Host != host || !strings.EqualFold(existing.Thread, b.Thread) || existing.Branch != b.Branch {
-				return errors.New("pull request is already bound to another session or branch")
+			// A retry must not skip a push. Only a reopened PR starts a new baseline.
+			if existing.Closed {
+				existing.Closed = false
+				existing.ReviewHead = b.ReviewHead
+				s.Bindings[key] = existing
 			}
 			return nil
 		}
