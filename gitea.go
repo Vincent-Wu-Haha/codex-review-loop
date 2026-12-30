@@ -37,13 +37,14 @@ type pullRequest struct {
 }
 
 type review struct {
-	ID          int64
-	Body        string
-	State       string
-	CommitID    string    `json:"commit_id"`
-	SubmittedAt time.Time `json:"submitted_at"`
-	Dismissed   bool
-	User        identity
+	CommentsCount int `json:"comments_count"`
+	ID            int64
+	Body          string
+	State         string
+	CommitID      string    `json:"commit_id"`
+	SubmittedAt   time.Time `json:"submitted_at"`
+	Dismissed     bool
+	User          identity
 }
 
 type comment struct {

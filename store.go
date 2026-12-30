@@ -26,6 +26,8 @@ type binding struct {
 	Thread           string
 	Branch           string
 	ReviewHead       string `json:",omitempty"`
+	RepliesSince     int64  `json:",omitempty"`
+	LastReplyID      int64  `json:",omitempty"`
 	Reviewers        []string
 	ReviewerOverride string
 	Requested        bool
@@ -38,6 +40,8 @@ type job struct {
 	ReviewID        int64
 	CommentID       int64  `json:",omitempty"`
 	CommentBodyHash string `json:",omitempty"`
+	ReplyAfterID    int64  `json:",omitempty"`
+	ReplyThroughID  int64  `json:",omitempty"`
 	Reviewer        string
 	BaseSHA         string
 	Status          string
