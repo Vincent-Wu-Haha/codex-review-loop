@@ -76,6 +76,8 @@ From the reviewer session, register the same PR to continue reviewing later upda
 codex-review-loop bind --reviewer --repo owner/repository --pr 42
 ```
 
+Add `--check` to either bind command to verify the worker credentials, repository, PR, session UUID format and binding conflicts without saving a binding or queuing work. This does not test whether Codex can resume the session. If the controller rejects `--reviewer`, upgrade the controller and worker together. Dropping the flag binds the author instead.
+
 Omit `--thread` when `CODEX_THREAD_ID` identifies the current session. The reviewer binding starts tracking from the head Gitea returns at registration. Set any standing authorization to publish reviews in the reviewer session. The first review request for a draft waits until it is ready.
 
 The authoring session receives verified Gitea review batches submitted using **Comment**, **Request changes**, or **Approve**, including their inline comments. This includes reviewers who were not assigned in advance. Keep automatic revision sessions scoped to PRs where you are comfortable receiving feedback from anyone who has permission to submit a review. Reviews without actionable fixes produce no commit. A reviewer explicitly pinned by an administrator remains the author binding's sole reviewer.
