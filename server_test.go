@@ -109,6 +109,12 @@ func TestRepositoryCreateAndUpdate(t *testing.T) {
 }
 
 func TestReviewLifecycle(t *testing.T) {
+	t.Run("after assignment", func(t *testing.T) { checkReviewLifecycle(t, false) })
+	t.Run("before first poll", func(t *testing.T) { checkReviewLifecycle(t, true) })
+}
+
+func checkReviewLifecycle(t *testing.T, beforeFirstPoll bool) {
+	t.Helper()
 	const (
 		thread = "01234567-0123-4123-8123-0123456789ab"
 		hook   = "integration-test-hook-secret"
@@ -118,7 +124,7 @@ func TestReviewLifecycle(t *testing.T) {
 	newSHA := strings.Repeat("b", 40)
 	feedback := review{ID: 5, User: identity{2, "reviewer"}, State: "REQUEST_CHANGES", CommitID: baseSHA, Body: "Please cover the edge case."}
 	approval := review{ID: 6, User: identity{2, "reviewer"}, State: "APPROVED", CommitID: newSHA, Body: "Looks good."}
-	head, ci, draft := baseSHA, "pending", true
+	head, ci, draft := baseSHA, "pending", !beforeFirstPoll
 	var reviews []review
 	reviewRequests := 0
 	hooks := 0
@@ -207,14 +213,18 @@ func TestReviewLifecycle(t *testing.T) {
 		t.Fatal("expected one Gitea webhook")
 	}
 	send("POST", "/worker/bind", `{"Repository":"example/project","Number":42,"Thread":"`+thread+`"}`, "worker", 204)
-	c.reconcile(context.Background())
-	if reviewRequests != 0 {
-		t.Fatal("a draft received a review request")
-	}
-	draft = false
-	c.reconcile(context.Background())
-	if reviewRequests != 1 {
-		t.Fatal("a ready PR should be assigned one reviewer")
+	initialRequests := 0
+	if !beforeFirstPoll {
+		c.reconcile(t.Context())
+		if reviewRequests != 0 {
+			t.Fatal("a draft received a review request")
+		}
+		draft = false
+		c.reconcile(t.Context())
+		initialRequests = 1
+		if reviewRequests != initialRequests {
+			t.Fatal("a ready PR should be assigned one reviewer")
+		}
 	}
 
 	payload := `{"action":"reviewed","number":42,"repository":{"id":7,"full_name":"example/project"},
@@ -227,6 +237,8 @@ func TestReviewLifecycle(t *testing.T) {
 	send("POST", "/webhooks/gitea", payload, "webhook", 202)
 	send("POST", "/webhooks/gitea", payload, "webhook", 202)
 
+	// Polling discovers the same review and must preserve the queued author job.
+	c.reconcile(t.Context())
 	restored, err := openStore(path)
 	if err != nil || len(restored.snapshot().Jobs) != 1 {
 		t.Fatalf("expected one persisted job from duplicate deliveries: %v", err)
@@ -248,13 +260,13 @@ func TestReviewLifecycle(t *testing.T) {
 	send("POST", endpoint, `{"Status":"updated","SHA":"`+newSHA+`"}`, "worker", 204)
 	send("POST", endpoint, `{"Status":"updated","SHA":"`+newSHA+`"}`, "worker", 204)
 	c.reconcile(context.Background())
-	if reviewRequests != 1 {
+	if reviewRequests != initialRequests {
 		t.Fatal("re-review was requested before CI passed")
 	}
 	ci = "success"
 	c.reconcile(context.Background())
 	c.reconcile(context.Background())
-	if reviewRequests != 2 || c.db.snapshot().Jobs[task.Job.ID].Status != "review_requested" {
+	if reviewRequests != initialRequests+1 || c.db.snapshot().Jobs[task.Job.ID].Status != "review_requested" {
 		t.Fatal("expected one re-review request after passing CI")
 	}
 	send("POST", "/webhooks/gitea", payload, "webhook", 204)
