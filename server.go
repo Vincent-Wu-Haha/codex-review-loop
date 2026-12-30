@@ -63,6 +63,7 @@ type dispatch struct {
 }
 
 type feedback struct {
+	AuthorReplies     []authorReply `json:",omitempty"`
 	Job               job
 	Binding           binding
 	Review            *review `json:",omitempty"`
@@ -348,6 +349,7 @@ func (c *controller) bind(w http.ResponseWriter, r *http.Request, checkOnly bool
 	if input.Reviewer {
 		key += reviewerBindingSuffix
 		b.ReviewHead = pr.Head.SHA
+		b.RepliesSince = time.Now().Unix()
 	}
 	conflicts := func(s state) bool {
 		existing, found := s.Bindings[key]
@@ -370,6 +372,7 @@ func (c *controller) bind(w http.ResponseWriter, r *http.Request, checkOnly bool
 			if existing.Closed {
 				existing.Closed = false
 				existing.ReviewHead = b.ReviewHead
+				existing.RepliesSince = b.RepliesSince
 				s.Bindings[key] = existing
 			}
 			return nil
@@ -620,6 +623,10 @@ func (c *controller) details(w http.ResponseWriter, r *http.Request) {
 	}
 	out := feedback{Job: j, Binding: b}
 	if b.ReviewHead != "" {
+		if j.ReplyThroughID != 0 {
+			c.replyDetails(w, r, out, pr)
+			return
+		}
 		jsonResponse(w, out)
 		return
 	}
@@ -800,7 +807,11 @@ func (c *controller) reconcileBinding(ctx context.Context, key string) {
 		return
 	}
 	if b.ReviewHead != "" {
-		c.queueReReview(key, b, repo.ID, pr.Head.SHA)
+		if pr.Head.SHA != b.ReviewHead {
+			c.queueReReview(key, b, repo.ID, pr.Head.SHA)
+		} else if pr.URL != "" && pr.User.ID > 0 {
+			c.reconcileReplies(ctx, key, b, repo.ID, pr)
+		}
 		return
 	}
 	if !b.Requested {

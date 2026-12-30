@@ -2,7 +2,7 @@
 
 Resume the right Codex session when an open Gitea PR changes or receives a review. The dashboard connects repositories and sets reviewers. Both loops can run on the same PR.
 
-- **Gitea Review Loop** resumes the reviewer session after the controller sees a new commit on the ready PR. The session reviews that commit and rechecks earlier findings.
+- **Gitea Review Loop** resumes the reviewer session when a ready PR receives a new commit or its author replies inline to a review of the current commit. The session reviews that commit and rechecks earlier findings.
 - **Gitea Commit Loop** resumes the authoring session when someone else submits a review or an eligible reviewer posts a conversation comment on the PR. It can address actionable feedback, push a tested revision to the same PR, and request re-review after CI.
 
 ## Install
@@ -79,6 +79,8 @@ codex-review-loop bind --reviewer --repo owner/repository --pr 42
 Add `--check` to either bind command to verify the worker credentials, repository, PR, session UUID format and binding conflicts without saving a binding or queuing work. This does not test whether Codex can resume the session. If the controller rejects `--reviewer`, upgrade the controller and worker together. Dropping the flag binds the author instead.
 
 Omit `--thread` when `CODEX_THREAD_ID` identifies the current session. The reviewer binding starts tracking from the head Gitea returns at registration. Set any standing authorization to publish reviews in the reviewer session. The first review request for a draft waits until it is ready.
+
+The controller checks inline review threads during its 15-second poll. New replies from the PR author on a review of the current HEAD are grouped after 10 seconds of quiet. The reviewer session receives the verified replies in `AuthorReplies` even if HEAD has not changed. The controller skips replies from before registration or the first poll after upgrading an existing binding. A new HEAD supersedes queued replies on the old commit. General PR conversation comments do not wake the reviewer.
 
 The authoring session receives verified Gitea review batches submitted using **Comment**, **Request changes**, or **Approve**, including their inline comments. This includes reviewers who were not assigned in advance. Keep automatic revision sessions scoped to PRs where you are comfortable receiving feedback from anyone who has permission to submit a review. Reviews without actionable fixes produce no commit. A reviewer explicitly pinned by an administrator remains the author binding's sole reviewer.
 
