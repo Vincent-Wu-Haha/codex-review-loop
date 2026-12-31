@@ -53,10 +53,37 @@ func TestFeishuAppListsGroupsAndSendsToSelection(t *testing.T) {
 		job{ID: "1-42-5", Reviewer: "alex", NewSHA: strings.Repeat("a", 40)},
 		repository{FeishuChatID: "oc_second", ReviewerLinks: map[string]string{"ou_alex": "alex"}})
 	if err != nil || sent["receive_id"] != "oc_second" || sent["msg_type"] != "post" ||
-		!strings.Contains(sent["content"], "Review Loop · Ready for re-review") ||
+		!strings.Contains(sent["content"], "代码已更新") ||
 		!strings.Contains(sent["content"], `"tag":"at","user_id":"ou_alex"`) ||
-		!strings.Contains(sent["content"], "sample/demo/pulls/42") {
+		!strings.Contains(sent["content"], "麻烦再看一下") ||
+		!strings.Contains(sent["content"], "sample/demo#42") ||
+		!strings.Contains(sent["content"], "https://git.example.org/sample/demo/pulls/42") ||
+		strings.Contains(sent["content"], strings.Repeat("a", 40)) {
 		t.Fatalf("unexpected Feishu delivery: %v, %v", sent, err)
+	}
+}
+
+func TestFeishuReReviewText(t *testing.T) {
+	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var sent struct {
+			Content struct{ Text string }
+		}
+		if err := json.NewDecoder(r.Body).Decode(&sent); err != nil {
+			t.Error(err)
+		}
+		const want = "alex，sample/demo#42 的代码已更新，麻烦再看一下，谢谢！\nhttps://git.example.org/sample/demo/pulls/42"
+		if sent.Content.Text != want {
+			t.Errorf("got %q, want %q", sent.Content.Text, want)
+		}
+		jsonResponse(w, map[string]int{"code": 0})
+	}))
+	defer fake.Close()
+
+	n := feishuNotifier{client: fake.Client(), hookURL: fake.URL}
+	err := n.send(t.Context(), "https://git.example.org", binding{Repository: "sample/demo", Number: 42},
+		job{Reviewer: "alex", NewSHA: strings.Repeat("a", 40)}, repository{})
+	if err != nil {
+		t.Fatal(err)
 	}
 }
 

@@ -177,8 +177,8 @@ func (n *feishuNotifier) send(ctx context.Context, gitBase string, b binding, j 
 	if repo.FeishuChatID != "" && n.appID != "" {
 		return n.sendReviewGroup(ctx, gitBase, b, j, repo, id)
 	}
-	message := fmt.Sprintf("Review Loop · Ready for re-review\n%s#%d\nReviewer: %s\nCommit: %s\n%s/%s/pulls/%d",
-		b.Repository, b.Number, j.Reviewer, j.NewSHA, gitBase, b.Repository, b.Number)
+	message := fmt.Sprintf("%s，%s#%d 的代码已更新，麻烦再看一下，谢谢！\n%s/%s/pulls/%d",
+		j.Reviewer, b.Repository, b.Number, gitBase, b.Repository, b.Number)
 	text := map[string]string{"text": message}
 	if recipient := n.recipients[strings.ToLower(j.Reviewer)]; recipient != "" {
 		return n.sendAppMessage(ctx, recipient, "open_id", "text", text, id)
@@ -200,12 +200,13 @@ func (n *feishuNotifier) sendReviewGroup(ctx context.Context, gitBase string, b 
 	}
 	link := fmt.Sprintf("%s/%s/pulls/%d", gitBase, b.Repository, b.Number)
 	content := map[string]any{"zh_cn": map[string]any{
-		"title": "Review Loop · Ready for re-review",
-		"content": [][]map[string]string{
-			{{"tag": "text", "text": "Reviewers: "}, reviewer},
-			{{"tag": "a", "href": link, "text": fmt.Sprintf("%s#%d", b.Repository, b.Number)}},
-			{{"tag": "text", "text": "Commit: " + j.NewSHA}},
-		},
+		"title": "代码已更新",
+		"content": [][]map[string]string{{
+			reviewer,
+			{"tag": "text", "text": "，麻烦再看一下 "},
+			{"tag": "a", "href": link, "text": fmt.Sprintf("%s#%d", b.Repository, b.Number)},
+			{"tag": "text", "text": " 的改动，谢谢！"},
+		}},
 	}}
 	return n.sendAppMessage(ctx, repo.FeishuChatID, "chat_id", "post", content, id)
 }
